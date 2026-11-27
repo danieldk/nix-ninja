@@ -280,7 +280,7 @@ fn fanin(mut args: impl Iterator<Item = String>) {
         &store_dir,
         &bash,
         "nn-task-fanin",
-        format!("echo {} {salt} > $out", leaf_inputs.len()),
+        format!("echo fan-in {} {salt} > $out", leaf_inputs.len()),
         &leaf_inputs,
         0,
     );
