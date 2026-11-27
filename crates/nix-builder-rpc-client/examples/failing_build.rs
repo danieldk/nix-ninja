@@ -26,7 +26,11 @@ use std::sync::Arc;
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let mode = args.next().expect("mode: ca | ia | drv | serial");
+    let mode = args.next().expect("mode: ca | ia | drv | serial | fanin");
+    if mode == "fanin" {
+        fanin(args);
+        return;
+    }
     if mode == "serial" {
         serial(args);
         return;
@@ -167,6 +171,148 @@ fn main() {
     }
 }
 
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+}
+
+fn built_out(p: &harmonia_store_path::StorePath) -> SingleDerivedPath {
+    SingleDerivedPath::Built {
+        drv_path: Arc::new(SingleDerivedPath::Opaque(p.clone())),
+        output: OutputName::from_str("out").unwrap(),
+    }
+}
+
+fn mint_ca_task(
+    minter: &BuilderRpcClient,
+    store_dir: &StoreDir,
+    bash: &str,
+    name: &str,
+    script: String,
+    inputs: &[SingleDerivedPath],
+    pad: usize,
+) -> harmonia_store_path::StorePath {
+    let out = OutputName::from_str("out").unwrap();
+    let mut drv = Derivation::new(
+        name.parse().unwrap(),
+        b"x86_64-linux"[..].into(),
+        format!("{bash}/bin/bash").into_bytes().into(),
+    );
+    drv.args.push(b"-c"[..].into());
+    drv.args.push(script.into_bytes().into());
+    drv.inputs
+        .insert(SingleDerivedPath::Opaque(store_dir.parse(bash).unwrap()));
+    drv.inputs.extend(inputs.iter().cloned());
+    if pad > 0 {
+        drv.env.insert(b"PAD"[..].into(), vec![b'x'; pad].into());
+        drv.env.insert(b"passAsFile"[..].into(), b"PAD"[..].into());
+    }
+    drv.outputs.insert(
+        out.clone(),
+        DerivationOutput::CAFloating(ContentAddressMethodAlgorithm::NixArchive(
+            harmonia_utils_hash::Algorithm::SHA256,
+        )),
+    );
+    drv.env.insert(
+        b"out"[..].into(),
+        Placeholder::standard_output(&out)
+            .render()
+            .into_os_string()
+            .into_encoded_bytes()
+            .into(),
+    );
+    minter
+        .add_drv_to_store(store_dir, &drv)
+        .expect("add_drv_to_store")
+}
+
+/// `fanin <bash-store-path> <N> <K> <S>`: one request for a task whose Built
+/// inputs are N earlier tasks' outputs (local/pending/daemon-worker-growth-
+/// fixture.md). With NN_FANIN_LEAVES_FIRST set, the leaves are realised first
+/// in one request each, then the fan-in; otherwise only the fan-in is
+/// requested, so its unbuilt closure is built inside that request.
+///
+/// The leaves and fan-in are minted by a host-route client, dropped before
+/// the series client connects. The series client uses an in-build pool of one
+/// and prints `realised <i> <unix-ms>` for each request. NN_SOCKET names the
+/// daemon socket and NN_SALT separates runs.
+fn fanin(mut args: impl Iterator<Item = String>) {
+    use harmonia_store_path::StorePath;
+    let bash = args.next().expect("a bash store path");
+    let n: usize = args.next().expect("N").parse().expect("N");
+    let k: usize = args.next().expect("K").parse().expect("K");
+    let s: usize = args.next().expect("S").parse().expect("S");
+    assert!(n > 0, "N must be positive");
+    let store_dir = StoreDir::new(std::path::Path::new("/nix/store")).unwrap();
+    let socket =
+        std::env::var("NN_SOCKET").unwrap_or_else(|_| "/nix/var/nix/daemon-socket/socket".into());
+    let socket = std::path::Path::new(&socket);
+    let salt = std::env::var("NN_SALT").unwrap_or_default();
+
+    let minter = BuilderRpcClient::connect_unix_sized(socket, false, 1).expect("connect");
+    let sources: Vec<SingleDerivedPath> = (0..k)
+        .map(|j| {
+            let name = format!("nn-src-fanin-{j}");
+            let p = minter
+                .add_to_store_text(&name, format!("{name} {salt}\n").as_bytes())
+                .expect("add a source");
+            SingleDerivedPath::Opaque(p)
+        })
+        .collect();
+    let leaves: Vec<StorePath> = (0..n)
+        .map(|i| {
+            mint_ca_task(
+                &minter,
+                &store_dir,
+                &bash,
+                &format!("nn-task-fanin-leaf-{i}"),
+                format!("echo leaf {i} {salt} > $out"),
+                &sources,
+                s,
+            )
+        })
+        .collect();
+    let leaf_inputs: Vec<SingleDerivedPath> = leaves.iter().map(built_out).collect();
+    let fan_in = mint_ca_task(
+        &minter,
+        &store_dir,
+        &bash,
+        "nn-task-fanin",
+        format!("echo {} {salt} > $out", leaf_inputs.len()),
+        &leaf_inputs,
+        0,
+    );
+    drop(minter);
+    if let Ok(path) = std::env::var("NN_DRVS_OUT") {
+        std::fs::write(path, format!("{}\n", store_dir.display(&fan_in))).expect("NN_DRVS_OUT");
+    }
+    let series = BuilderRpcClient::connect_unix_sized(socket, true, 1).expect("connect");
+    let leaves_first = std::env::var_os("NN_FANIN_LEAVES_FIRST").is_some();
+    println!(
+        "series start {} task(s) {}",
+        if leaves_first { n + 1 } else { 1 },
+        now_ms()
+    );
+    if leaves_first {
+        for (i, leaf) in leaves.iter().enumerate() {
+            series
+                .build_paths(&store_dir, &[built_out(leaf)], Patience::Single)
+                .expect("realise leaf");
+            println!("realised {} {}", i + 1, now_ms());
+        }
+    }
+    series
+        .build_paths(&store_dir, &[built_out(&fan_in)], Patience::Single)
+        .expect("realise fan-in");
+    println!(
+        "realised {} {}",
+        if leaves_first { n + 1 } else { 1 },
+        now_ms()
+    );
+}
+
 /// `serial <bash-store-path> <N> <K> <S>`: the daemon worker growth fixture
 /// (local/pending/daemon-worker-growth-fixture.md). Adds K text sources and
 /// mints N task derivations shaped like the driver's (floating CA NAR
@@ -204,17 +350,6 @@ fn serial(mut args: impl Iterator<Item = String>) {
         std::env::var("NN_SOCKET").unwrap_or_else(|_| "/nix/var/nix/daemon-socket/socket".into());
     let socket = std::path::Path::new(&socket);
     let salt = std::env::var("NN_SALT").unwrap_or_default();
-    let out = OutputName::from_str("out").unwrap();
-    let built = |p: &StorePath| SingleDerivedPath::Built {
-        drv_path: Arc::new(SingleDerivedPath::Opaque(p.clone())),
-        output: out.clone(),
-    };
-    let now_ms = || {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis()
-    };
 
     let tasks: Vec<StorePath> = match std::env::var("NN_DRVS") {
         Ok(list) => std::fs::read_to_string(&list)
@@ -224,39 +359,6 @@ fn serial(mut args: impl Iterator<Item = String>) {
             .collect(),
         Err(_) => {
             let minter = BuilderRpcClient::connect_unix_sized(socket, false, 1).expect("connect");
-            let mint = |name: String, script: String, inputs: &[SingleDerivedPath], pad: usize| {
-                let mut drv = Derivation::new(
-                    name.parse().unwrap(),
-                    b"x86_64-linux"[..].into(),
-                    format!("{bash}/bin/bash").into_bytes().into(),
-                );
-                drv.args.push(b"-c"[..].into());
-                drv.args.push(script.into_bytes().into());
-                drv.inputs
-                    .insert(SingleDerivedPath::Opaque(store_dir.parse(&bash).unwrap()));
-                drv.inputs.extend(inputs.iter().cloned());
-                if pad > 0 {
-                    drv.env.insert(b"PAD"[..].into(), vec![b'x'; pad].into());
-                    drv.env.insert(b"passAsFile"[..].into(), b"PAD"[..].into());
-                }
-                drv.outputs.insert(
-                    out.clone(),
-                    DerivationOutput::CAFloating(ContentAddressMethodAlgorithm::NixArchive(
-                        harmonia_utils_hash::Algorithm::SHA256,
-                    )),
-                );
-                drv.env.insert(
-                    b"out"[..].into(),
-                    Placeholder::standard_output(&out)
-                        .render()
-                        .into_os_string()
-                        .into_encoded_bytes()
-                        .into(),
-                );
-                minter
-                    .add_drv_to_store(&store_dir, &drv)
-                    .expect("add_drv_to_store")
-            };
             let fresh: usize = std::env::var("NN_FRESH_SOURCES")
                 .map(|v| v.parse().expect("NN_FRESH_SOURCES"))
                 .unwrap_or(0);
@@ -274,8 +376,11 @@ fn serial(mut args: impl Iterator<Item = String>) {
                 .map(|i| {
                     let mut sources = shared.clone();
                     sources.extend((0..fresh).map(|j| add(format!("nn-src-{i}-{j}"))));
-                    mint(
-                        format!("nn-task-{i}"),
+                    mint_ca_task(
+                        &minter,
+                        &store_dir,
+                        &bash,
+                        &format!("nn-task-{i}"),
                         format!("echo task {i} {salt} > $out"),
                         &sources,
                         s,
@@ -308,7 +413,7 @@ fn serial(mut args: impl Iterator<Item = String>) {
     println!("series start {} task(s) {}", tasks.len(), now_ms());
     for (i, t) in tasks.iter().enumerate() {
         series
-            .build_paths(&store_dir, &[built(t)], Patience::Single)
+            .build_paths(&store_dir, &[built_out(t)], Patience::Single)
             .expect("realise");
         println!("realised {} {}", i + 1, now_ms());
     }
