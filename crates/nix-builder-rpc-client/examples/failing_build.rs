@@ -390,15 +390,18 @@ fn fanin(mut args: impl Iterator<Item = String>) {
 /// by a thread of one daemon worker, the shape of a recursive round's
 /// top-level worker. Mints N base tasks and N leaves (each leaf names D base
 /// outputs as Built inputs, so a fan-in over valid leaves must resolve every
-/// leaf; D = 0 gives `fanin`'s flat leaves), 2C fan-in tasks over all
-/// leaves, and an outer task (`requiredSystemFeatures = recursive-nix`)
-/// whose builder runs `$NN_EX fanin-inner C <2C drvs>`.
+/// leaf; D = 0 gives `fanin`'s flat leaves), C fan-in tasks per phase over
+/// all leaves, and an outer task (`requiredSystemFeatures = recursive-nix`)
+/// whose builder runs `$NN_EX fanin-inner C <phases> <drvs>`. The phases are
+/// `unbuilt` then `valid` (C fan-ins over the unbuilt closure, then C over
+/// the leaves it left valid). With NN_FANIN_LEAVES_FIRST set the series
+/// client first realises each leaf in its own request and the build runs
+/// `valid` alone, so no measured request has to build the closure.
 ///
 /// The build is chrooted, so NN_EX names this binary where the daemon's
 /// `extra-sandbox-paths` mounts it, and NN_EX_DEPS lists the store paths it
 /// loads (its interpreter and RUNPATH), declared as inputs so the chroot has
-/// them. `fanin-inner` writes its request times to the build log. The
-/// series client requests the outer task alone.
+/// them. `fanin-inner` writes its request times to the build log.
 fn fanin_conc(mut args: impl Iterator<Item = String>) {
     let bash = args.next().expect("a bash store path");
     let n: usize = args.next().expect("N").parse().expect("N");
@@ -440,8 +443,14 @@ fn fanin_conc(mut args: impl Iterator<Item = String>) {
     };
     let leaves = mint_layer(&minter, &store_dir, &bash, &layer, &salt);
     let leaf_inputs: Vec<SingleDerivedPath> = leaves.iter().map(built_out).collect();
-    // The first C are requested over unbuilt leaves, the last C after them.
-    let fans: Vec<String> = ["unbuilt", "valid"]
+    let leaves_first = std::env::var_os("NN_FANIN_LEAVES_FIRST").is_some();
+    let phases: &[&str] = if leaves_first {
+        &["valid"]
+    } else {
+        &["unbuilt", "valid"]
+    };
+    // C fan-ins per phase, in phase order.
+    let fans: Vec<String> = phases
         .iter()
         .flat_map(|phase| (0..c).map(move |j| (phase, j)))
         .map(|(phase, j)| {
@@ -471,7 +480,8 @@ fn fanin_conc(mut args: impl Iterator<Item = String>) {
         &bash,
         "nn-task-fanin-outer",
         format!(
-            "exec \"$NN_EX\" fanin-inner {c} {} # {salt}",
+            "exec \"$NN_EX\" fanin-inner {c} {} {} # {salt}",
+            phases.join(","),
             fans.join(" ")
         ),
         &outer_inputs,
@@ -492,26 +502,41 @@ fn fanin_conc(mut args: impl Iterator<Item = String>) {
         std::fs::write(path, format!("{}\n", store_dir.display(&outer))).expect("NN_DRVS_OUT");
     }
     let series = BuilderRpcClient::connect_unix_sized(socket, true, 1).expect("connect");
-    println!("series start 1 task(s) {}", now_ms());
+    let total = if leaves_first { n + 1 } else { 1 };
+    println!("series start {total} task(s) {}", now_ms());
+    if leaves_first {
+        for (i, leaf) in leaves.iter().enumerate() {
+            series
+                .build_paths(&store_dir, &[built_out(leaf)], Patience::Single)
+                .expect("realise leaf");
+            println!("realised {} {}", i + 1, now_ms());
+        }
+    }
     series
         .build_paths(&store_dir, &[built_out(&outer)], Patience::Single)
         .expect("realise the outer task");
-    println!("realised 1 {}", now_ms());
+    println!("realised {total} {}", now_ms());
 }
 
-/// `fanin-inner <C> <drv>...`: the builder half of `fanin-conc`. Connects
-/// through the build's own socket (NIX_REMOTE, in-build route) with a pool
-/// of C, then per phase releases C threads together, each requesting one
-/// fan-in. Prints `nn-inner: phase <name> start|end <ms>` and
-/// `nn-inner: done <name> <j> <ms>` on stderr (the build log), then writes
-/// $out.
+/// `fanin-inner <C> <phase,...> <drv>...`: the builder half of `fanin-conc`.
+/// Connects through the build's own socket (NIX_REMOTE, in-build route)
+/// with a pool of C, then per phase releases C threads together, each
+/// requesting one fan-in of that phase's C. Prints
+/// `nn-inner: phase <name> start|end <ms>` and `nn-inner: done <name> <j>
+/// <ms>` on stderr (the build log), then writes $out.
 fn fanin_inner(mut args: impl Iterator<Item = String>) {
     let c: usize = args.next().expect("C").parse().expect("C");
+    let phases: Vec<String> = args
+        .next()
+        .expect("phases")
+        .split(',')
+        .map(str::to_owned)
+        .collect();
     let drvs: Vec<String> = args.collect();
-    assert_eq!(drvs.len(), 2 * c, "2C fan-in drvs");
+    assert_eq!(drvs.len(), phases.len() * c, "C fan-in drvs per phase");
     let store_dir = StoreDir::new(std::path::Path::new("/nix/store")).unwrap();
     let client = BuilderRpcClient::connect_from_env(Some(c)).expect("connect");
-    for (phase, chunk) in ["unbuilt", "valid"].iter().zip(drvs.chunks(c)) {
+    for (phase, chunk) in phases.iter().zip(drvs.chunks(c)) {
         let barrier = std::sync::Barrier::new(c);
         eprintln!("nn-inner: phase {phase} start {}", now_ms());
         std::thread::scope(|sc| {
