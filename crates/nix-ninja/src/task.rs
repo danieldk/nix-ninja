@@ -9189,6 +9189,14 @@ fn report_progress(n_tasks: u64) {
     // unreadable without knowing how many were considered, and this
     // number exists to be compared against the cost of acting on it.
     let prune = prune_line(declared, kept);
+    // The include search memo grows with distinct (include dir, spelling)
+    // pairs, not headers, so it is the term a graph with many distinct -I
+    // sets pays for; printed last so every field before it keeps its place.
+    let (pairs, names, name_bytes) = deps_infer::c_include_parser::include_search_cache_stats();
+    let include_search = format!(
+        ", include search {pairs} pairs over {names} paths ({} MiB names)",
+        name_bytes >> 20
+    );
     // Read ONCE: mallinfo2 walks every arena under the malloc lock, so the
     // tick below shares this sample instead of taking a second.
     let heap_now = self_heap_mib();
@@ -9226,7 +9234,7 @@ fn report_progress(n_tasks: u64) {
              file adds {} s/{} calls ({} s on cache hits), \
              scan {}/{} parsed, \
              discovery cache {}/{} hits, \
-             rss {} MiB{}{}{}",
+             rss {} MiB{}{}{}{}",
         RESOLVE_MS.load(Ordering::Relaxed) / 1000,
         NT_WORKLIST_MS.load(Ordering::Relaxed) / 1000,
         NT_CMDLINE_MS.load(Ordering::Relaxed) / 1000,
@@ -9258,6 +9266,7 @@ fn report_progress(n_tasks: u64) {
         heap,
         heap_delta,
         prune,
+        include_search,
     );
 }
 

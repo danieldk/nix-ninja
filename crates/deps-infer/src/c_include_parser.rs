@@ -1077,12 +1077,79 @@ fn lexical_normalize(p: &Path) -> PathBuf {
     out
 }
 
+/// `head.join(tail)` resolved as `canonicalize_cached` resolves it, memoized
+/// by the PAIR rather than by the joined path.
+///
+/// The include search probes every include dir for every spelling, so the
+/// joined-path cache held one owned path per (dir, spelling) pair, misses
+/// included: about 138 bytes an entry measured on a fixture whose keys were
+/// 48 bytes, and a translation-unit set whose `-I` lists differ meets most of
+/// dirs x spellings. Interning both halves stores each path once and each
+/// pair as twelve bytes. Answers are the same function of the same probe;
+/// only a probe that fails with an I/O error is left uncached, as before.
 fn try_resolve(
     head: &Path,
     tail: &Path,
     virtual_paths: Option<&HashMap<PathBuf, PathBuf>>,
 ) -> Option<PathBuf> {
-    canonicalize_cached(head.join(tail), virtual_paths).ok()?
+    let joined = head.join(tail);
+    if let Some(answer) = virtual_answer(&joined, virtual_paths) {
+        return answer;
+    }
+    {
+        let cache = PAIR_CACHE.read().unwrap();
+        if let (Some(&h), Some(&t)) = (cache.ids.get(head), cache.ids.get(tail)) {
+            if let Some(&v) = cache.pairs.get(&(h, t)) {
+                return (v != PAIR_MISS).then(|| cache.names[v as usize].to_path_buf());
+            }
+        }
+    }
+    let result = probe_disk(&joined).ok()?;
+    let mut cache = PAIR_CACHE.write().unwrap();
+    let h = cache.intern(head);
+    let t = cache.intern(tail);
+    let v = result.as_deref().map_or(PAIR_MISS, |p| cache.intern(p));
+    cache.pairs.insert((h, t), v);
+    result
+}
+
+/// Value of a cached pair that resolved to nothing.
+const PAIR_MISS: u32 = u32::MAX;
+
+/// Interned paths and the (head, tail) -> result map over their ids.
+#[derive(Default)]
+struct PairCache {
+    ids: rustc_hash::FxHashMap<Arc<Path>, u32>,
+    names: Vec<Arc<Path>>,
+    pairs: rustc_hash::FxHashMap<(u32, u32), u32>,
+}
+
+impl PairCache {
+    fn intern(&mut self, p: &Path) -> u32 {
+        if let Some(&id) = self.ids.get(p) {
+            return id;
+        }
+        let id = u32::try_from(self.names.len())
+            .ok()
+            .filter(|&id| id != PAIR_MISS)
+            .expect("fewer than 2^32 - 1 distinct include paths");
+        let arc: Arc<Path> = Arc::from(p);
+        self.names.push(arc.clone());
+        self.ids.insert(arc, id);
+        id
+    }
+}
+
+static PAIR_CACHE: LazyLock<RwLock<PairCache>> = LazyLock::new(Default::default);
+
+/// `(pairs, interned paths, interned path bytes)` held by the include-search
+/// memo, for the driver's progress tick: its size is a function of the
+/// graph's include dirs, and a memo whose size is never printed is a claim
+/// nobody can check.
+pub fn include_search_cache_stats() -> (u64, u64, u64) {
+    let cache = PAIR_CACHE.read().unwrap();
+    let bytes = cache.names.iter().map(|p| p.as_os_str().len() as u64).sum();
+    (cache.pairs.len() as u64, cache.names.len() as u64, bytes)
 }
 
 // FxHash rather than SipHash: keys are long PathBufs probed a few times per
@@ -1100,6 +1167,27 @@ where
     PathBuf: Borrow<P>,
     P: Hash + Eq,
 {
+    if let Some(answer) = virtual_answer(path.as_ref(), virtual_paths) {
+        return Ok(answer);
+    }
+    {
+        let cache = PATH_CACHE.read().unwrap();
+        if let Some(cached) = cache.get(&path) {
+            return Ok(cached.clone());
+        }
+    }
+    let result = probe_disk(path.as_ref())?;
+    let mut cache = PATH_CACHE.write().unwrap();
+    cache.insert(path.as_ref().to_path_buf(), result.clone());
+    Ok(result)
+}
+
+/// The virtual map's answer for `key`, or None when the map has none and the
+/// disk must be asked. `Some(None)` is an answer: a declared directory.
+fn virtual_answer(
+    key: &Path,
+    virtual_paths: Option<&HashMap<PathBuf, PathBuf>>,
+) -> Option<Option<PathBuf>> {
     // A VIRTUAL HIT BYPASSES THE DIRECTORY GUARD BELOW, AND BOTH PROBES DO
     // IT. The guard at the filesystem lookup refuses a directory so the
     // include search falls through as the compiler's does; a path answered
@@ -1120,9 +1208,8 @@ where
     // lookup O(V) - measured 25% of driver CPU in Components::next_back at
     // task 10,500 of the qtwebengine graph, the superlinear resolve climb.
     if let Some(virtual_paths) = virtual_paths {
-        let key: &Path = path.as_ref();
         if let Some(actual_path) = virtual_paths.get::<Path>(key) {
-            return Ok(virtual_hit(actual_path));
+            return Some(virtual_hit(actual_path));
         }
         // THE KEY IS A SPELLING AND THE MAP HOLDS GRAPH PATHS, so probing it
         // verbatim asks a question the map cannot answer. `#include
@@ -1142,20 +1229,15 @@ where
         let normalized = lexical_normalize(key);
         if normalized != key {
             if let Some(actual_path) = virtual_paths.get::<Path>(normalized.as_path()) {
-                return Ok(virtual_hit(actual_path));
+                return Some(virtual_hit(actual_path));
             }
         }
     }
+    None
+}
 
-    {
-        // Then try the cache.
-        let cache = PATH_CACHE.read().unwrap();
-        if let Some(cached) = cache.get(&path) {
-            return Ok(cached.clone());
-        }
-    }
-
-    // If cache-miss, then look it up ourselves.
+/// The filesystem's answer for an include candidate, uncached.
+fn probe_disk(path: &Path) -> Result<Option<PathBuf>, std::io::Error> {
     // A DIRECTORY IS NOT A HEADER, AND `exists()` SAYS YES TO ONE. gcc
     // skips a directory found on the include path and keeps searching;
     // this returned it as the resolved include, the BFS queued it, and
@@ -1169,8 +1251,8 @@ where
     // patchelf.rs, and the same remedy - refusing here, at the single
     // resolution point, lets the search fall through to the next include
     // dir exactly as the compiler does.
-    let mut result = match std::fs::metadata(path.as_ref()) {
-        Ok(md) if !md.is_dir() => Some(canonicalize(&path)?),
+    let mut result = match std::fs::metadata(path) {
+        Ok(md) if !md.is_dir() => Some(canonicalize(path)?),
         _ => None,
     };
 
@@ -1186,7 +1268,7 @@ where
     // it. Asked only after the physical probe misses, so a symlinked
     // component that the physical walk resolves keeps its answer.
     if result.is_none() {
-        let key: &Path = path.as_ref();
+        let key: &Path = path;
         if key
             .components()
             .any(|c| c == std::path::Component::ParentDir)
@@ -1201,10 +1283,6 @@ where
             }
         }
     }
-
-    let mut cache = PATH_CACHE.write().unwrap();
-    cache.insert(path.as_ref().to_path_buf(), result.clone());
-
     Ok(result)
 }
 
