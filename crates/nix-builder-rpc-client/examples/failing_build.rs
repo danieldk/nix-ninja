@@ -26,9 +26,19 @@ use std::sync::Arc;
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let mode = args.next().expect("mode: ca | ia | drv | serial | fanin");
+    let mode = args
+        .next()
+        .expect("mode: ca | ia | drv | serial | fanin | fanin-conc | fanin-inner");
     if mode == "fanin" {
         fanin(args);
+        return;
+    }
+    if mode == "fanin-conc" {
+        fanin_conc(args);
+        return;
+    }
+    if mode == "fanin-inner" {
+        fanin_inner(args);
         return;
     }
     if mode == "serial" {
@@ -194,6 +204,22 @@ fn mint_ca_task(
     inputs: &[SingleDerivedPath],
     pad: usize,
 ) -> harmonia_store_path::StorePath {
+    let drv = ca_task(store_dir, bash, name, script, inputs, pad);
+    minter
+        .add_drv_to_store(store_dir, &drv)
+        .expect("add_drv_to_store")
+}
+
+/// The task derivation `mint_ca_task` adds, for a caller that sets more
+/// environment before adding it.
+fn ca_task(
+    store_dir: &StoreDir,
+    bash: &str,
+    name: &str,
+    script: String,
+    inputs: &[SingleDerivedPath],
+    pad: usize,
+) -> Derivation {
     let out = OutputName::from_str("out").unwrap();
     let mut drv = Derivation::new(
         name.parse().unwrap(),
@@ -223,9 +249,62 @@ fn mint_ca_task(
             .into_encoded_bytes()
             .into(),
     );
-    minter
-        .add_drv_to_store(store_dir, &drv)
-        .expect("add_drv_to_store")
+    drv
+}
+
+/// K text sources shared by every task of a fan-in arm.
+fn mint_sources(minter: &BuilderRpcClient, k: usize, salt: &str) -> Vec<SingleDerivedPath> {
+    (0..k)
+        .map(|j| {
+            let name = format!("nn-src-fanin-{j}");
+            let p = minter
+                .add_to_store_text(&name, format!("{name} {salt}\n").as_bytes())
+                .expect("add a source");
+            SingleDerivedPath::Opaque(p)
+        })
+        .collect()
+}
+
+/// One layer of N tasks named `nn-task-fanin-<name>-<i>`, each naming every
+/// source, S bytes of padding and the outputs of `per` tasks of the layer
+/// `under` (task i takes under[i], under[i+1], ... wrapping).
+struct Layer<'a> {
+    name: &'a str,
+    n: usize,
+    pad: usize,
+    sources: &'a [SingleDerivedPath],
+    under: &'a [harmonia_store_path::StorePath],
+    per: usize,
+}
+
+fn mint_layer(
+    minter: &BuilderRpcClient,
+    store_dir: &StoreDir,
+    bash: &str,
+    layer: &Layer,
+    salt: &str,
+) -> Vec<harmonia_store_path::StorePath> {
+    assert!(
+        layer.per == 0 || !layer.under.is_empty(),
+        "per > 0 needs a layer under"
+    );
+    (0..layer.n)
+        .map(|i| {
+            let mut inputs = layer.sources.to_vec();
+            inputs.extend(
+                (0..layer.per).map(|j| built_out(&layer.under[(i + j) % layer.under.len()])),
+            );
+            mint_ca_task(
+                minter,
+                store_dir,
+                bash,
+                &format!("nn-task-fanin-{}-{i}", layer.name),
+                format!("echo {} {i} {salt} > $out", layer.name),
+                &inputs,
+                layer.pad,
+            )
+        })
+        .collect()
 }
 
 /// `fanin <bash-store-path> <N> <K> <S>`: one request for a task whose Built
@@ -237,9 +316,9 @@ fn mint_ca_task(
 /// The leaves and fan-in are minted by a host-route client, dropped before
 /// the series client connects. The series client uses an in-build pool of one
 /// and prints `realised <i> <unix-ms>` for each request. NN_SOCKET names the
-/// daemon socket and NN_SALT separates runs.
+/// daemon socket, NN_SALT separates runs and NN_DRVS_OUT, when set, receives
+/// the fan-in's drv path.
 fn fanin(mut args: impl Iterator<Item = String>) {
-    use harmonia_store_path::StorePath;
     let bash = args.next().expect("a bash store path");
     let n: usize = args.next().expect("N").parse().expect("N");
     let k: usize = args.next().expect("K").parse().expect("K");
@@ -252,28 +331,21 @@ fn fanin(mut args: impl Iterator<Item = String>) {
     let salt = std::env::var("NN_SALT").unwrap_or_default();
 
     let minter = BuilderRpcClient::connect_unix_sized(socket, false, 1).expect("connect");
-    let sources: Vec<SingleDerivedPath> = (0..k)
-        .map(|j| {
-            let name = format!("nn-src-fanin-{j}");
-            let p = minter
-                .add_to_store_text(&name, format!("{name} {salt}\n").as_bytes())
-                .expect("add a source");
-            SingleDerivedPath::Opaque(p)
-        })
-        .collect();
-    let leaves: Vec<StorePath> = (0..n)
-        .map(|i| {
-            mint_ca_task(
-                &minter,
-                &store_dir,
-                &bash,
-                &format!("nn-task-fanin-leaf-{i}"),
-                format!("echo leaf {i} {salt} > $out"),
-                &sources,
-                s,
-            )
-        })
-        .collect();
+    let sources = mint_sources(&minter, k, &salt);
+    let leaves = mint_layer(
+        &minter,
+        &store_dir,
+        &bash,
+        &Layer {
+            name: "leaf",
+            n,
+            pad: s,
+            sources: &sources,
+            under: &[],
+            per: 0,
+        },
+        &salt,
+    );
     let leaf_inputs: Vec<SingleDerivedPath> = leaves.iter().map(built_out).collect();
     let fan_in = mint_ca_task(
         &minter,
@@ -311,6 +383,153 @@ fn fanin(mut args: impl Iterator<Item = String>) {
         if leaves_first { n + 1 } else { 1 },
         now_ms()
     );
+}
+
+/// `fanin-conc <bash-store-path> <N> <K> <S> <C> <D>`: C concurrent fan-in
+/// requests from inside ONE recursive-nix build, so every request is served
+/// by a thread of one daemon worker, the shape of a recursive round's
+/// top-level worker. Mints N base tasks and N leaves (each leaf names D base
+/// outputs as Built inputs, so a fan-in over valid leaves must resolve every
+/// leaf; D = 0 gives `fanin`'s flat leaves), 2C fan-in tasks over all
+/// leaves, and an outer task (`requiredSystemFeatures = recursive-nix`)
+/// whose builder runs `$NN_EX fanin-inner C <2C drvs>`.
+///
+/// The build is chrooted, so NN_EX names this binary where the daemon's
+/// `extra-sandbox-paths` mounts it, and NN_EX_DEPS lists the store paths it
+/// loads (its interpreter and RUNPATH), declared as inputs so the chroot has
+/// them. `fanin-inner` writes its request times to the build log. The
+/// series client requests the outer task alone.
+fn fanin_conc(mut args: impl Iterator<Item = String>) {
+    let bash = args.next().expect("a bash store path");
+    let n: usize = args.next().expect("N").parse().expect("N");
+    let k: usize = args.next().expect("K").parse().expect("K");
+    let s: usize = args.next().expect("S").parse().expect("S");
+    let c: usize = args.next().expect("C").parse().expect("C");
+    let d: usize = args.next().expect("D").parse().expect("D");
+    assert!(n > 0 && c > 0, "N and C must be positive");
+    let ex = std::env::var("NN_EX").expect("NN_EX: this binary inside the build");
+    let deps = std::env::var("NN_EX_DEPS").expect("NN_EX_DEPS: the binary's store paths");
+    let store_dir = StoreDir::new(std::path::Path::new("/nix/store")).unwrap();
+    let socket =
+        std::env::var("NN_SOCKET").unwrap_or_else(|_| "/nix/var/nix/daemon-socket/socket".into());
+    let socket = std::path::Path::new(&socket);
+    let salt = std::env::var("NN_SALT").unwrap_or_default();
+
+    let minter = BuilderRpcClient::connect_unix_sized(socket, false, 1).expect("connect");
+    let sources = mint_sources(&minter, k, &salt);
+    let base = if d > 0 {
+        let layer = Layer {
+            name: "base",
+            n,
+            pad: s,
+            sources: &sources,
+            under: &[],
+            per: 0,
+        };
+        mint_layer(&minter, &store_dir, &bash, &layer, &salt)
+    } else {
+        Vec::new()
+    };
+    let layer = Layer {
+        name: "leaf",
+        n,
+        pad: s,
+        sources: &sources,
+        under: &base,
+        per: d,
+    };
+    let leaves = mint_layer(&minter, &store_dir, &bash, &layer, &salt);
+    let leaf_inputs: Vec<SingleDerivedPath> = leaves.iter().map(built_out).collect();
+    // The first C are requested over unbuilt leaves, the last C after them.
+    let fans: Vec<String> = ["unbuilt", "valid"]
+        .iter()
+        .flat_map(|phase| (0..c).map(move |j| (phase, j)))
+        .map(|(phase, j)| {
+            let p = mint_ca_task(
+                &minter,
+                &store_dir,
+                &bash,
+                &format!("nn-task-fanin-{phase}-{j}"),
+                format!("echo fan-in {phase} {j} {n} {salt} > $out"),
+                &leaf_inputs,
+                0,
+            );
+            store_dir.display(&p).to_string()
+        })
+        .collect();
+    // The fan-in drvs are input sources, so the build's restricted store
+    // allows building them; the binary's store paths are inputs so the
+    // chroot holds them.
+    let outer_inputs: Vec<SingleDerivedPath> = fans
+        .iter()
+        .map(String::as_str)
+        .chain(deps.split_whitespace())
+        .map(|p| SingleDerivedPath::Opaque(store_dir.parse(p).unwrap()))
+        .collect();
+    let mut outer = ca_task(
+        &store_dir,
+        &bash,
+        "nn-task-fanin-outer",
+        format!(
+            "exec \"$NN_EX\" fanin-inner {c} {} # {salt}",
+            fans.join(" ")
+        ),
+        &outer_inputs,
+        0,
+    );
+    outer.env.insert(
+        b"requiredSystemFeatures"[..].into(),
+        b"recursive-nix"[..].into(),
+    );
+    outer
+        .env
+        .insert(b"NN_EX"[..].into(), ex.into_bytes().into());
+    let outer = minter
+        .add_drv_to_store(&store_dir, &outer)
+        .expect("add_drv_to_store");
+    drop(minter);
+    if let Ok(path) = std::env::var("NN_DRVS_OUT") {
+        std::fs::write(path, format!("{}\n", store_dir.display(&outer))).expect("NN_DRVS_OUT");
+    }
+    let series = BuilderRpcClient::connect_unix_sized(socket, true, 1).expect("connect");
+    println!("series start 1 task(s) {}", now_ms());
+    series
+        .build_paths(&store_dir, &[built_out(&outer)], Patience::Single)
+        .expect("realise the outer task");
+    println!("realised 1 {}", now_ms());
+}
+
+/// `fanin-inner <C> <drv>...`: the builder half of `fanin-conc`. Connects
+/// through the build's own socket (NIX_REMOTE, in-build route) with a pool
+/// of C, then per phase releases C threads together, each requesting one
+/// fan-in. Prints `nn-inner: phase <name> start|end <ms>` and
+/// `nn-inner: done <name> <j> <ms>` on stderr (the build log), then writes
+/// $out.
+fn fanin_inner(mut args: impl Iterator<Item = String>) {
+    let c: usize = args.next().expect("C").parse().expect("C");
+    let drvs: Vec<String> = args.collect();
+    assert_eq!(drvs.len(), 2 * c, "2C fan-in drvs");
+    let store_dir = StoreDir::new(std::path::Path::new("/nix/store")).unwrap();
+    let client = BuilderRpcClient::connect_from_env(Some(c)).expect("connect");
+    for (phase, chunk) in ["unbuilt", "valid"].iter().zip(drvs.chunks(c)) {
+        let barrier = std::sync::Barrier::new(c);
+        eprintln!("nn-inner: phase {phase} start {}", now_ms());
+        std::thread::scope(|sc| {
+            for (j, d) in chunk.iter().enumerate() {
+                let (client, store_dir, barrier) = (&client, &store_dir, &barrier);
+                sc.spawn(move || {
+                    let p = store_dir.parse(d).unwrap();
+                    barrier.wait();
+                    client
+                        .build_paths(store_dir, &[built_out(&p)], Patience::Single)
+                        .expect("realise a fan-in");
+                    eprintln!("nn-inner: done {phase} {j} {}", now_ms());
+                });
+            }
+        });
+        eprintln!("nn-inner: phase {phase} end {}", now_ms());
+    }
+    std::fs::write(std::env::var("out").expect("$out"), "done\n").expect("write $out");
 }
 
 /// `serial <bash-store-path> <N> <K> <S>`: the daemon worker growth fixture
