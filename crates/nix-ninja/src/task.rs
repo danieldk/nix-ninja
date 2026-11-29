@@ -1654,6 +1654,13 @@ pub struct Runner {
     /// The stamp outputs whose records the last `new_task` merged, read
     /// by the record step that follows it to work out `covers`.
     stamp_records_merged: Vec<FileId>,
+    /// One shared copy of every file any stamp record holds. Records
+    /// compound down a stamp chain, so each held its own deep copy of the
+    /// same files: a 60-edge chain over 6,000 files kept 41 MB of copies in
+    /// a fixture, where the pointers into this set are 8 bytes an entry.
+    /// `Ord` rather than a hash: `DerivedFile` derives no `Hash`, and its
+    /// crate is in the task binary's fileset.
+    stamp_files: std::collections::BTreeSet<std::sync::Arc<DerivedFile>>,
     /// Every output of a multi-output task, keyed by each of its outputs:
     /// a consumer depending on ONE of them gets the co-outputs too, since
     /// tools follow a declared output to files written beside it.
@@ -1877,6 +1884,7 @@ impl Runner {
             stamp_inputs: HashMap::new(),
             stamp_input_files: HashMap::new(),
             stamp_records_merged: Vec::new(),
+            stamp_files: Default::default(),
             co_outputs: HashMap::new(),
             soname_links: HashMap::new(),
             gir_includes: HashMap::new(),
@@ -2528,7 +2536,10 @@ impl Runner {
                     record.push(up);
                 }
             }
-            let record: std::sync::Arc<[DerivedFile]> = record.into();
+            let record: std::sync::Arc<[std::sync::Arc<DerivedFile>]> = record
+                .into_iter()
+                .map(|df| intern_derived_file(&mut self.stamp_files, df))
+                .collect();
             let covers = stamp_record_covers(
                 &record,
                 std::mem::take(&mut self.stamp_records_merged),
@@ -25115,20 +25126,35 @@ fn computed_path_carry(p: &Path) -> Option<PathBuf> {
 /// after a consumer recorded it covered would need its record re-checked.
 #[derive(Clone)]
 pub struct StampRecord {
-    pub files: std::sync::Arc<[DerivedFile]>,
+    pub files: std::sync::Arc<[std::sync::Arc<DerivedFile>]>,
     pub covers: std::sync::Arc<rustc_hash::FxHashSet<FileId>>,
+}
+
+/// The shared copy of `df` in `set`, added if absent.
+pub fn intern_derived_file(
+    set: &mut std::collections::BTreeSet<std::sync::Arc<DerivedFile>>,
+    df: DerivedFile,
+) -> std::sync::Arc<DerivedFile> {
+    if let Some(held) = set.get(&df) {
+        return held.clone();
+    }
+    let arc = std::sync::Arc::new(df);
+    set.insert(arc.clone());
+    arc
 }
 
 /// The `covers` of a new stamp `record`, given the upstream stamp outputs
 /// whose records the task merged. One already covered by a checked one is
 /// contained transitively and is not checked again.
-pub fn stamp_record_covers(
-    record: &[DerivedFile],
+pub fn stamp_record_covers<R: std::borrow::Borrow<DerivedFile>>(
+    record: &[R],
     merged: Vec<FileId>,
     records: &HashMap<FileId, StampRecord>,
 ) -> rustc_hash::FxHashSet<FileId> {
-    let paths: rustc_hash::FxHashSet<&Path> =
-        record.iter().map(|df| df.build_path.as_path()).collect();
+    let paths: rustc_hash::FxHashSet<&Path> = record
+        .iter()
+        .map(|df| df.borrow().build_path.as_path())
+        .collect();
     let mut covers = rustc_hash::FxHashSet::default();
     for u in merged {
         if covers.contains(&u) {
@@ -25172,7 +25198,7 @@ pub fn merge_stamp_record(
         }
         input_set
             .entry(df.build_path.clone())
-            .or_insert_with(|| df.clone());
+            .or_insert_with(|| (**df).clone());
     }
     true
 }
@@ -38939,9 +38965,27 @@ mod stamp_record_covers_tests {
 
     fn rec(files: Vec<DerivedFile>, covers: &[usize]) -> StampRecord {
         StampRecord {
-            files: files.into(),
+            files: files.into_iter().map(std::sync::Arc::new).collect(),
             covers: std::sync::Arc::new(covers.iter().map(|u| FileId::from(*u)).collect()),
         }
+    }
+
+    // Records down a chain hold the same files; each must point at one copy.
+    #[test]
+    fn interning_an_equal_file_returns_the_held_copy() {
+        let mut set = std::collections::BTreeSet::new();
+        let first = intern_derived_file(&mut set, df('0', "a"));
+        let again = intern_derived_file(&mut set, df('0', "a"));
+        let other = intern_derived_file(&mut set, df('1', "a"));
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &again),
+            "an equal file got a second copy"
+        );
+        assert!(
+            !std::sync::Arc::ptr_eq(&first, &other),
+            "a different value shared a copy"
+        );
+        assert_eq!(set.len(), 2);
     }
 
     fn ids(v: &[usize]) -> rustc_hash::FxHashSet<FileId> {
@@ -38998,7 +39042,7 @@ mod stamp_record_covers_tests {
                     }
                     naive
                         .entry(f.build_path.clone())
-                        .or_insert_with(|| f.clone());
+                        .or_insert_with(|| (**f).clone());
                 }
             }
             let (mut set, mut covered) = (Default::default(), Default::default());
