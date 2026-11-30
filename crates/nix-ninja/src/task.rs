@@ -22383,6 +22383,86 @@ fn dir_exceeds_files(dir: &Path, cap: usize) -> bool {
 /// closures on qtwebengine 6.11.2's mojo and grit edges.
 const PYTHON_DEP_DIR_CAP: usize = 8192;
 
+/// Whether DIR is at or below a directory the python closure already carried
+/// whole. Lexical, so a remainder that climbs (`p/../x`, from a sys.path
+/// splice) is not below `p`.
+pub fn is_below_carried(dir: &Path, carried: &[PathBuf]) -> bool {
+    carried.iter().any(|c| {
+        dir.strip_prefix(c).is_ok_and(|rest| {
+            !rest
+                .components()
+                .any(|k| k == std::path::Component::ParentDir)
+        })
+    })
+}
+
+/// Keep the first entry for each build path, in order. A file can still reach
+/// a closure twice (a `.py` sibling uploaded alone and again by a walk), and
+/// every consumer folds the closure into a map keyed by build path, so a
+/// repeat adds nothing a task can see.
+pub fn dedup_by_build_path(files: &mut Vec<DerivedFile>) {
+    let mut seen: rustc_hash::FxHashSet<PathBuf> = rustc_hash::FxHashSet::default();
+    files.retain(|f| seen.insert(f.build_path.clone()));
+}
+
+#[cfg(test)]
+mod python_closure_dedup_tests {
+    use super::*;
+
+    #[test]
+    fn below_carried_is_lexical_and_refuses_a_climb() {
+        let carried = vec![PathBuf::from("third_party/catapult/tracing")];
+        assert!(is_below_carried(
+            Path::new("third_party/catapult/tracing"),
+            &carried
+        ));
+        assert!(is_below_carried(
+            Path::new("third_party/catapult/tracing/tracing/ui"),
+            &carried
+        ));
+        // A climb after the prefix names a directory the walk never reached.
+        assert!(!is_below_carried(
+            Path::new("third_party/catapult/tracing/../devil"),
+            &carried
+        ));
+        // A sibling sharing a string prefix is not below it.
+        assert!(!is_below_carried(
+            Path::new("third_party/catapult/tracing_build"),
+            &carried
+        ));
+        assert!(!is_below_carried(
+            Path::new("third_party/catapult"),
+            &carried
+        ));
+        assert!(!is_below_carried(Path::new("build"), &[]));
+    }
+
+    #[test]
+    fn dedup_keeps_the_first_of_each_build_path_in_order() {
+        let sd = StoreDir::new("/nix/store").unwrap();
+        let f = |h: char, p: &str| {
+            let hash: String = std::iter::repeat_n(h, 32).collect();
+            DerivedFile::from_encoded(&sd, &format!("/nix/store/{hash}-x:{p}:")).unwrap()
+        };
+        // Nix base32 lacks e, o, u and t.
+        let mut v = vec![
+            f('a', "b/x.py"),
+            f('b', "b/y.py"),
+            f('c', "b/x.py"),
+            f('d', "z.py"),
+            f('f', "b/y.py"),
+        ];
+        dedup_by_build_path(&mut v);
+        let paths: Vec<_> = v
+            .iter()
+            .map(|d| d.build_path.display().to_string())
+            .collect();
+        assert_eq!(paths, ["b/x.py", "b/y.py", "z.py"]);
+        // DerivedFile has no Debug (its crate is in the task fileset).
+        assert!(v[0] == f('a', "b/x.py"), "the FIRST b/x.py survives");
+    }
+}
+
 /// The memoized closure behind upload_python_closure, shared by Arc so
 /// a caller that only needs to CHECK membership (the per-task python
 /// sibling pass) iterates the one canonical copy instead of cloning
@@ -22411,6 +22491,9 @@ fn python_closure_cached(
     }
     let mut fresh: Vec<DerivedFile> = Vec::new();
     upload_python_closure_uncached(rpc_client, build_dir, start_dir, &mut fresh)?;
+    dedup_by_build_path(&mut fresh);
+    // The memo keeps this Vec for the whole run; retain leaves its capacity.
+    fresh.shrink_to_fit();
     crate::resolve_cache::record("py", start_dir, &fresh);
     let arc = Arc::new(fresh);
     memo.lock()
@@ -23285,12 +23368,23 @@ fn upload_python_closure_uncached(
     let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut queue: Vec<PathBuf> = vec![start_dir.to_path_buf()];
     const DEP_DIR_CAP: usize = PYTHON_DEP_DIR_CAP;
+    // Directories already carried whole. A walk is recursive, so a directory
+    // at or below one of these is already in `out` file for file, through the
+    // same filter and inside the same cap: carrying it again only repeats
+    // entries (a package is carried, queued, and its subpackages carried again
+    // when it is popped, once per level of nesting).
+    let carried: std::cell::RefCell<Vec<PathBuf>> = Default::default();
+    let already_carried = |dir: &Path| is_below_carried(dir, &carried.borrow());
     // OVER THE CAP IS A REFUSAL, like the closure's own directory cap: a
     // skipped dependency is a partial closure.
     let upload_dir = |dir: &Path, out: &mut Vec<DerivedFile>| -> Result<bool> {
+        if already_carried(dir) {
+            return Ok(true);
+        }
         match walk_dir_capped(rpc_client, build_dir, dir, DEP_DIR_CAP)? {
             Some(files) => {
                 out.extend(files);
+                carried.borrow_mut().push(dir.to_path_buf());
                 Ok(true)
             }
             None => Err(anyhow!(
@@ -23477,8 +23571,13 @@ fn upload_python_closure_uncached(
             // sys.path splices readable on one line still help for the
             // shapes the structural probes miss.
             for sp in python_syspath_dirs(&dir)? {
+                if already_carried(&sp) {
+                    queue.push(sp);
+                    continue;
+                }
                 if let Some(files) = walk_dir_capped(rpc_client, build_dir, &sp, DEP_DIR_CAP)? {
                     out.extend(files);
+                    carried.borrow_mut().push(sp.clone());
                     queue.push(sp);
                     continue;
                 }
