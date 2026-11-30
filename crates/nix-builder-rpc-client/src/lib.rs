@@ -1238,9 +1238,11 @@ pub struct BuilderRpcClient {
     /// Multi-thread so the pool's RAII drop tasks can complete asynchronously.
     runtime: Runtime,
     pool: BoundedPool,
-    /// The pool's connection count, so a caller fanning out requests never
-    /// queues more of them than there are connections to carry them.
-    pool_max: usize,
+    /// How many single-derivation requests a multi-derivation `build_paths`
+    /// (the end-of-run placement passes) sends at once: never more than the
+    /// pool's connections, so no request queues for one that cannot come.
+    /// See `placement_width`.
+    placement_width: usize,
     /// Whether or not nix-ninja is running within a derivation
     /// Needed since scanning is not available outside derivations
     in_drv: bool,
@@ -1419,6 +1421,40 @@ pub fn for_each_bounded<T: Send>(
         }
     }
     Ok(out)
+}
+
+/// The variable that bounds placement width.
+pub const PLACEMENT_WIDTH_ENV: &str = "NIX_NINJA_PLACEMENT_WIDTH";
+
+/// Placement width from `NIX_NINJA_PLACEMENT_WIDTH`, never above `pool_max`.
+///
+/// Each concurrent placement request makes the daemon worker resolve its own
+/// copy of the inputs it names, so worker memory grows with this width
+/// (linear in concurrent requests on the fan-in fixture). At qtwebengine's
+/// placement of 80,266 outputs, six requests took the build cgroup's worker
+/// from 5.1 to 35.5 GiB in four minutes beside a 38 GiB driver, and the round
+/// was stopped at the cgroup's swap limit (stage 3, 2026-11-30).
+///
+/// A variable rather than a memory reading because a builder cannot see the
+/// reading that matters: the sandbox has no /sys, so the build cgroup the
+/// worker is charged to is invisible, and host MemAvailable read 37 GiB with
+/// the cgroup 20 GiB from its limit. The consumer knows the ceiling and sizes
+/// its packages; unset keeps the pool's width. Not forwarded to tasks
+/// (`forwarded_to_every_task` names no NIX_NINJA_ key), so setting it re-keys
+/// nothing.
+///
+/// Zero or a non-number is refused rather than read as unset: a typo would
+/// otherwise run at full width while the consumer believes it is bounded.
+pub fn placement_width(raw: Option<&str>, pool_max: usize) -> std::result::Result<usize, String> {
+    let Some(raw) = raw else {
+        return Ok(pool_max.max(1));
+    };
+    match raw.trim().parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n.min(pool_max.max(1))),
+        _ => Err(format!(
+            "{PLACEMENT_WIDTH_ENV}={raw:?} is not a width: give a whole number of at least 1, or unset it"
+        )),
+    }
 }
 
 /// The error for the first of `misses` whose derivation already failed in
@@ -1920,10 +1956,21 @@ impl BuilderRpcClient {
                 RECYCLE_DRV_BYTES,
             )
         };
+        let placement_width = placement_width(
+            std::env::var(PLACEMENT_WIDTH_ENV).ok().as_deref(),
+            pool_max.max(1),
+        )
+        .map_err(|msg| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg)))?;
+        if placement_width < pool_max.max(1) {
+            eprintln!(
+                "nix-ninja: placement width {placement_width} of {} connection(s) ({PLACEMENT_WIDTH_ENV})",
+                pool_max.max(1)
+            );
+        }
         Ok(Self {
             runtime,
             pool,
-            pool_max: pool_max.max(1),
+            placement_width,
             in_drv,
             retain_drvs,
             uploaded_drvs: Default::default(),
@@ -2407,7 +2454,10 @@ impl BuilderRpcClient {
             // Each request still names one derivation, so the crash above
             // cannot be reached; width is the pool's, so no request waits on
             // an acquire deadline for a connection that cannot come.
-            let results = for_each_bounded(groups.len(), self.pool_max, |g| {
+            // Width is the placement width, not the pool's: each concurrent
+            // request costs the daemon worker its own copy of the inputs it
+            // resolves (see `placement_width`).
+            let results = for_each_bounded(groups.len(), self.placement_width, |g| {
                 let subset: Vec<SingleDerivedPath> =
                     groups[g].iter().map(|&i| misses[i].clone()).collect();
                 self.build_paths_uncached(store_dir, &subset, patience)
@@ -3831,5 +3881,48 @@ mod fan_out_tests {
     fn fan_out_returns_an_error() {
         let r = for_each_bounded(8, 3, |i| if i == 5 { Err(Error::NoDaemon) } else { Ok(i) });
         assert!(r.is_err());
+    }
+
+    /// Unset keeps the pool's width, so a consumer that never sets the
+    /// variable places exactly as before.
+    #[test]
+    fn placement_width_unset_is_the_pool() {
+        assert_eq!(placement_width(None, 6), Ok(6));
+        assert_eq!(placement_width(None, 0), Ok(1));
+    }
+
+    #[test]
+    fn placement_width_bounds_and_never_exceeds_the_pool() {
+        assert_eq!(placement_width(Some("1"), 6), Ok(1));
+        assert_eq!(placement_width(Some(" 2 "), 6), Ok(2));
+        assert_eq!(placement_width(Some("24"), 6), Ok(6));
+    }
+
+    /// A typo must not run at full width while the consumer believes the
+    /// placement is bounded, and zero would admit nothing.
+    #[test]
+    fn placement_width_refuses_what_is_not_a_width() {
+        for bad in ["0", "", "two", "-1", "1.5"] {
+            let e = placement_width(Some(bad), 6).expect_err(bad);
+            assert!(e.contains(PLACEMENT_WIDTH_ENV), "{e}");
+        }
+    }
+
+    /// The bound the placement passes rely on, at the width the variable
+    /// sets: one request at a time means one at a time.
+    #[test]
+    fn fan_out_at_width_one_is_serial() {
+        let live = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let w = placement_width(Some("1"), 6).unwrap();
+        for_each_bounded(8, w, |i| {
+            let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            live.fetch_sub(1, Ordering::SeqCst);
+            Ok(i)
+        })
+        .unwrap();
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
     }
 }
