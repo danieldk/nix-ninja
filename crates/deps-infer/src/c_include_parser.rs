@@ -869,7 +869,7 @@ pub fn seed_dotdot_dirs(
     let Ok(include_dirs) = gcc_include_parser::parse_include_dirs(cmdline) else {
         return Vec::new();
     };
-    let virtual_paths = virtual_paths.map(VirtualPaths::new);
+    let virtual_paths = virtual_paths.map(VirtualPaths::unscreened);
     let mut out: Vec<PathBuf> = Vec::new();
     for f in files {
         let Ok((_, dirs)) = extract_includes(f, f, &include_dirs, virtual_paths.as_ref()) else {
@@ -1189,22 +1189,32 @@ fn resolve_first<'h>(
 /// candidate only if their last components are equal, and normalizing a
 /// candidate keeps a last component that is a name, so a spelling whose
 /// file name ends no key cannot hit under any include dir.
+///
+/// Building the set hashes every key, so it pays only where one map serves a
+/// whole scan. `unscreened` is for a caller asking about a file or two: the
+/// driver's climb pass calls `seed_dotdot_dirs` once per reached header with
+/// the task's whole input map, and a set per call cost more than every
+/// lookup it saved.
 pub struct VirtualPaths<'a> {
     map: &'a HashMap<PathBuf, PathBuf>,
-    names: rustc_hash::FxHashSet<&'a std::ffi::OsStr>,
+    names: Option<rustc_hash::FxHashSet<&'a std::ffi::OsStr>>,
 }
 
 impl<'a> VirtualPaths<'a> {
     pub fn new(map: &'a HashMap<PathBuf, PathBuf>) -> Self {
-        let names = map.keys().filter_map(|k| k.file_name()).collect();
+        let names = Some(map.keys().filter_map(|k| k.file_name()).collect());
         Self { map, names }
+    }
+
+    pub fn unscreened(map: &'a HashMap<PathBuf, PathBuf>) -> Self {
+        Self { map, names: None }
     }
 
     /// The map, or None when no key can equal any head joined with `tail`.
     /// A spelling with no file name (`..`, `.`) always asks the map.
     fn for_tail(&self, tail: &Path) -> Option<&'a HashMap<PathBuf, PathBuf>> {
-        match tail.file_name() {
-            Some(name) if !self.names.contains(name) => None,
+        match (&self.names, tail.file_name()) {
+            (Some(names), Some(name)) if !names.contains(name) => None,
             _ => Some(self.map),
         }
     }
