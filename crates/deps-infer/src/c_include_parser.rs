@@ -165,6 +165,7 @@ fn bfs_parse_includes_with_defines(
     }
     let mut pending_uses: Vec<(PathBuf, String)> = Vec::new();
     let mut resolved: rustc_hash::FxHashSet<(PathBuf, String, String)> = Default::default();
+    let virtual_paths = virtual_paths.as_ref().map(VirtualPaths::new);
 
     // Initialize queue with starting files
     for file in files {
@@ -291,7 +292,7 @@ pub struct SourceWithIncludes {
 pub fn all_sources_and_includes<I, E>(
     paths: I,
     includes: &[PathBuf],
-    virtual_paths: Option<&HashMap<PathBuf, PathBuf>>,
+    virtual_paths: Option<&VirtualPaths>,
 ) -> Result<Vec<SourceWithIncludes>>
 where
     I: Iterator<Item = Result<PathBuf, E>>,
@@ -316,7 +317,7 @@ where
         // spelling and the sandbox compile died at the dist one.
         let (spelled, path) = match entry {
             Ok(value) => {
-                let canon = canonicalize_cached(value.clone(), virtual_paths)
+                let canon = canonicalize_cached(value.clone(), virtual_paths.map(|v| v.map))
                     .map_err(|e| anyhow!("{:?}", e))?
                     .ok_or(anyhow!(
                         "Required file not found {}",
@@ -728,7 +729,7 @@ pub fn extract_includes(
     path: &Path,
     spelled: &Path,
     include_dirs: &[PathBuf],
-    virtual_paths: Option<&HashMap<PathBuf, PathBuf>>,
+    virtual_paths: Option<&VirtualPaths>,
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     // A GENERATED HEADER IS RESOLVABLE BEFORE IT EXISTS, AND SCANNING IT
     // IS WHAT KILLED THE FIRST REAL PACKAGE TO CARRY ONE. `virtual_paths`
@@ -776,7 +777,7 @@ pub fn extract_includes(
     let scan = match scan_directives(path) {
         Ok(scan) => scan,
         Err(e) => {
-            if is_declared_virtual(path, virtual_paths) && !path.exists() {
+            if is_declared_virtual(path, virtual_paths.map(|v| v.map)) && !path.exists() {
                 return Ok((Vec::new(), Vec::new()));
             }
             return Err(e);
@@ -868,9 +869,10 @@ pub fn seed_dotdot_dirs(
     let Ok(include_dirs) = gcc_include_parser::parse_include_dirs(cmdline) else {
         return Vec::new();
     };
+    let virtual_paths = virtual_paths.map(VirtualPaths::new);
     let mut out: Vec<PathBuf> = Vec::new();
     for f in files {
-        let Ok((_, dirs)) = extract_includes(f, f, &include_dirs, virtual_paths) else {
+        let Ok((_, dirs)) = extract_includes(f, f, &include_dirs, virtual_paths.as_ref()) else {
             continue;
         };
         for d in dirs {
@@ -1008,6 +1010,33 @@ mod virtual_lookup_agreement_tests {
         );
         assert!(!is_declared_virtual(Path::new("gen/other.h"), Some(&vp)));
     }
+
+    /// THE FILE-NAME SCREEN MUST NEVER SKIP A HIT. A key named `x.h` is found
+    /// through the second include dir, verbatim and through a `..` spelling
+    /// that only the normalized probe matches; a name no key ends in skips
+    /// the map; a spelling with no file name always asks it.
+    #[test]
+    fn the_file_name_screen_keeps_every_virtual_hit() {
+        let vp: HashMap<PathBuf, PathBuf> = HashMap::from([(
+            PathBuf::from("nn-screen-gen/x.h"),
+            PathBuf::from("nn-screen-gen/x.h"),
+        )]);
+        let v = super::VirtualPaths::new(&vp);
+        let heads = [
+            PathBuf::from("nn-screen-nowhere"),
+            PathBuf::from("nn-screen-gen"),
+        ];
+        for tail in ["x.h", "sub/../x.h"] {
+            let got = super::resolve_first(&heads, Path::new(tail), Some(&v));
+            assert_eq!(
+                got,
+                Some((&heads[1], PathBuf::from("nn-screen-gen/x.h"))),
+                "{tail} must resolve virtually through the second dir"
+            );
+        }
+        assert!(v.for_tail(Path::new("y.h")).is_none());
+        assert!(v.for_tail(Path::new("sub/..")).is_some());
+    }
 }
 
 #[cfg(test)]
@@ -1087,7 +1116,7 @@ fn lexical_normalize(p: &Path) -> PathBuf {
 fn try_resolve(
     head: &PathBuf,
     tail: &Path,
-    virtual_paths: Option<&HashMap<PathBuf, PathBuf>>,
+    virtual_paths: Option<&VirtualPaths>,
 ) -> Option<PathBuf> {
     resolve_first(std::slice::from_ref(head), tail, virtual_paths).map(|(_, p)| p)
 }
@@ -1102,8 +1131,9 @@ fn try_resolve(
 fn resolve_first<'h>(
     heads: &'h [PathBuf],
     tail: &Path,
-    virtual_paths: Option<&HashMap<PathBuf, PathBuf>>,
+    virtual_paths: Option<&VirtualPaths>,
 ) -> Option<(&'h PathBuf, PathBuf)> {
+    let virtual_paths = virtual_paths.and_then(|v| v.for_tail(tail));
     let mut joined = PathBuf::new();
     let mut cache = Some(PAIR_CACHE.read().unwrap());
     let mut t = cache.as_ref().and_then(|c| c.id(tail));
@@ -1143,6 +1173,35 @@ fn resolve_first<'h>(
         }
     }
     None
+}
+
+/// The caller's virtual map with the file names its keys end in.
+///
+/// The include search asks the map about every include dir for every
+/// include, and the map hashes the whole joined path with SipHash: 47% of
+/// the search's samples on a probe with a 5,000-entry map. A key equals a
+/// candidate only if their last components are equal, and normalizing a
+/// candidate keeps a last component that is a name, so a spelling whose
+/// file name ends no key cannot hit under any include dir.
+pub struct VirtualPaths<'a> {
+    map: &'a HashMap<PathBuf, PathBuf>,
+    names: rustc_hash::FxHashSet<&'a std::ffi::OsStr>,
+}
+
+impl<'a> VirtualPaths<'a> {
+    pub fn new(map: &'a HashMap<PathBuf, PathBuf>) -> Self {
+        let names = map.keys().filter_map(|k| k.file_name()).collect();
+        Self { map, names }
+    }
+
+    /// The map, or None when no key can equal any head joined with `tail`.
+    /// A spelling with no file name (`..`, `.`) always asks the map.
+    fn for_tail(&self, tail: &Path) -> Option<&'a HashMap<PathBuf, PathBuf>> {
+        match tail.file_name() {
+            Some(name) if !self.names.contains(name) => None,
+            _ => Some(self.map),
+        }
+    }
 }
 
 /// Value of a cached pair that resolved to nothing.
@@ -2015,6 +2074,7 @@ mod tests {
 
         // The includer resolves it and DECLARES it: that half must keep
         // working, or the generated header never reaches the sandbox.
+        let virtual_paths = super::VirtualPaths::new(&virtual_paths);
         let (includes, _) =
             super::extract_includes(&tu, &tu, std::slice::from_ref(&d), Some(&virtual_paths))
                 .unwrap();
@@ -2052,6 +2112,7 @@ mod tests {
         assert!(!absent.exists());
 
         let empty = std::collections::HashMap::new();
+        let empty = super::VirtualPaths::new(&empty);
         assert!(
             super::extract_includes(&absent, &absent, std::slice::from_ref(&d), Some(&empty))
                 .is_err(),
