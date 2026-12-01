@@ -1132,8 +1132,11 @@ fn try_resolve(
 ///
 /// One include is searched against every include dir, so the memo's read
 /// lock and the spelling's id are taken once for the list rather than once
-/// per dir, and the joined candidate reuses one buffer. Per dir the answer
-/// is unchanged: the virtual map first, then the memo, then the disk.
+/// per dir, the disk's answers are memoized under one write lock when the
+/// search ends, and the joined candidate is built only for a question that
+/// needs it (the virtual map, or a memo miss) in one reused buffer. Per dir
+/// the answer is unchanged: the virtual map first, then the memo, then the
+/// disk.
 fn resolve_first<'h>(
     heads: &'h [PathBuf],
     tail: &Path,
@@ -1141,16 +1144,26 @@ fn resolve_first<'h>(
 ) -> Option<(&'h PathBuf, PathBuf)> {
     let virtual_paths = virtual_paths.and_then(|v| v.for_tail(tail));
     let mut joined = PathBuf::new();
+    let join = |buf: &mut PathBuf, head: &Path| {
+        buf.clear();
+        buf.push(head);
+        buf.push(tail);
+    };
     let mut cache = Some(PAIR_CACHE.read().unwrap());
     let mut t = cache.as_ref().and_then(|c| c.id(tail));
+    let mut probed: Vec<(&'h PathBuf, Option<PathBuf>)> = Vec::new();
+    let mut found = None;
     for head in heads {
-        joined.clear();
-        joined.push(head);
-        joined.push(tail);
-        if let Some(answer) = virtual_answer(&joined, virtual_paths) {
-            match answer {
-                Some(p) => return Some((head, p)),
-                None => continue,
+        if virtual_paths.is_some() {
+            join(&mut joined, head);
+            if let Some(answer) = virtual_answer(&joined, virtual_paths) {
+                match answer {
+                    Some(p) => {
+                        found = Some((head, p));
+                        break;
+                    }
+                    None => continue,
+                }
             }
         }
         let c = cache.get_or_insert_with(|| PAIR_CACHE.read().unwrap());
@@ -1162,23 +1175,33 @@ fn resolve_first<'h>(
                 if v == PAIR_MISS {
                     continue;
                 }
-                return Some((head, c.names[v as usize].to_path_buf()));
+                found = Some((head, c.names[v as usize].to_path_buf()));
+                break;
             }
         }
         cache = None;
+        join(&mut joined, head);
         let Ok(result) = probe_disk(&joined) else {
             continue;
         };
-        let mut w = PAIR_CACHE.write().unwrap();
-        let h = w.intern(head);
-        let t = w.intern(tail);
-        let v = result.as_deref().map_or(PAIR_MISS, |p| w.intern(p));
-        w.pairs.insert((h, t), v);
-        if let Some(p) = result {
-            return Some((head, p));
+        let hit = result.clone();
+        probed.push((head, result));
+        if let Some(p) = hit {
+            found = Some((head, p));
+            break;
         }
     }
-    None
+    drop(cache);
+    if !probed.is_empty() {
+        let mut w = PAIR_CACHE.write().unwrap();
+        let t = w.intern(tail);
+        for (head, result) in probed {
+            let h = w.intern(head);
+            let v = result.as_deref().map_or(PAIR_MISS, |p| w.intern(p));
+            w.pairs.insert((h, t), v);
+        }
+    }
+    found
 }
 
 /// The caller's virtual map with the file names its keys end in.
