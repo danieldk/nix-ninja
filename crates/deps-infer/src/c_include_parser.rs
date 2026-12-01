@@ -239,9 +239,8 @@ fn bfs_parse_includes_with_defines(
                 let hit = try_resolve(dir, &tail, virtual_paths.as_ref())
                     .map(|p| (dir.clone(), p))
                     .or_else(|| {
-                        include_dirs.iter().find_map(|i| {
-                            try_resolve(i, &tail, virtual_paths.as_ref()).map(|p| (i.clone(), p))
-                        })
+                        resolve_first(include_dirs, &tail, virtual_paths.as_ref())
+                            .map(|(i, p)| (i.clone(), p))
                     });
                 if let Some((head, p)) = hit {
                     resolved.insert(key);
@@ -832,10 +831,7 @@ pub fn extract_includes(
                     continue;
                 }
             }
-            if let Some((i, p)) = include_dirs
-                .iter()
-                .find_map(|i| try_resolve(i, &d.name, virtual_paths).map(|p| (i, p)))
-            {
+            if let Some((i, p)) = resolve_first(include_dirs, &d.name, virtual_paths) {
                 push_both(i, &d.name, p);
             }
         }
@@ -1089,29 +1085,64 @@ fn lexical_normalize(p: &Path) -> PathBuf {
 /// pair as twelve bytes. Answers are the same function of the same probe;
 /// only a probe that fails with an I/O error is left uncached, as before.
 fn try_resolve(
-    head: &Path,
+    head: &PathBuf,
     tail: &Path,
     virtual_paths: Option<&HashMap<PathBuf, PathBuf>>,
 ) -> Option<PathBuf> {
-    let joined = head.join(tail);
-    if let Some(answer) = virtual_answer(&joined, virtual_paths) {
-        return answer;
-    }
-    {
-        let cache = PAIR_CACHE.read().unwrap();
-        if let (Some(&h), Some(&t)) = (cache.ids.get(head), cache.ids.get(tail)) {
-            if let Some(&v) = cache.pairs.get(&(h, t)) {
-                return (v != PAIR_MISS).then(|| cache.names[v as usize].to_path_buf());
+    resolve_first(std::slice::from_ref(head), tail, virtual_paths).map(|(_, p)| p)
+}
+
+/// The first of `heads` under which `tail` resolves, with what it resolves
+/// to: `try_resolve` over each head in order.
+///
+/// One include is searched against every include dir, so the memo's read
+/// lock and the spelling's id are taken once for the list rather than once
+/// per dir, and the joined candidate reuses one buffer. Per dir the answer
+/// is unchanged: the virtual map first, then the memo, then the disk.
+fn resolve_first<'h>(
+    heads: &'h [PathBuf],
+    tail: &Path,
+    virtual_paths: Option<&HashMap<PathBuf, PathBuf>>,
+) -> Option<(&'h PathBuf, PathBuf)> {
+    let mut joined = PathBuf::new();
+    let mut cache = Some(PAIR_CACHE.read().unwrap());
+    let mut t = cache.as_ref().and_then(|c| c.id(tail));
+    for head in heads {
+        joined.clear();
+        joined.push(head);
+        joined.push(tail);
+        if let Some(answer) = virtual_answer(&joined, virtual_paths) {
+            match answer {
+                Some(p) => return Some((head, p)),
+                None => continue,
             }
         }
+        let c = cache.get_or_insert_with(|| PAIR_CACHE.read().unwrap());
+        if t.is_none() {
+            t = c.id(tail);
+        }
+        if let (Some(h), Some(t)) = (c.id(head), t) {
+            if let Some(&v) = c.pairs.get(&(h, t)) {
+                if v == PAIR_MISS {
+                    continue;
+                }
+                return Some((head, c.names[v as usize].to_path_buf()));
+            }
+        }
+        cache = None;
+        let Ok(result) = probe_disk(&joined) else {
+            continue;
+        };
+        let mut w = PAIR_CACHE.write().unwrap();
+        let h = w.intern(head);
+        let t = w.intern(tail);
+        let v = result.as_deref().map_or(PAIR_MISS, |p| w.intern(p));
+        w.pairs.insert((h, t), v);
+        if let Some(p) = result {
+            return Some((head, p));
+        }
     }
-    let result = probe_disk(&joined).ok()?;
-    let mut cache = PAIR_CACHE.write().unwrap();
-    let h = cache.intern(head);
-    let t = cache.intern(tail);
-    let v = result.as_deref().map_or(PAIR_MISS, |p| cache.intern(p));
-    cache.pairs.insert((h, t), v);
-    result
+    None
 }
 
 /// Value of a cached pair that resolved to nothing.
@@ -1120,14 +1151,51 @@ const PAIR_MISS: u32 = u32::MAX;
 /// Interned paths and the (head, tail) -> result map over their ids.
 #[derive(Default)]
 struct PairCache {
-    ids: rustc_hash::FxHashMap<Arc<Path>, u32>,
+    ids: rustc_hash::FxHashMap<PathKey, u32>,
     names: Vec<Arc<Path>>,
     pairs: rustc_hash::FxHashMap<(u32, u32), u32>,
 }
 
+/// An interned path hashed and compared as its bytes.
+///
+/// `Path`'s own Hash walks the path separator by separator so that `a//b`
+/// and `a/b` agree, and it was the largest frame of the include search. Two
+/// spellings of one directory now intern apart, which costs a duplicate
+/// entry and changes no answer: each pair's value is the disk's answer for
+/// the joined path, the same for either spelling.
+struct PathKey(Arc<Path>);
+
+fn path_bytes(p: &Path) -> &[u8] {
+    p.as_os_str().as_encoded_bytes()
+}
+
+impl std::hash::Hash for PathKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        path_bytes(&self.0).hash(state)
+    }
+}
+
+impl PartialEq for PathKey {
+    fn eq(&self, other: &Self) -> bool {
+        path_bytes(&self.0) == path_bytes(&other.0)
+    }
+}
+
+impl Eq for PathKey {}
+
+impl Borrow<[u8]> for PathKey {
+    fn borrow(&self) -> &[u8] {
+        path_bytes(&self.0)
+    }
+}
+
 impl PairCache {
+    fn id(&self, p: &Path) -> Option<u32> {
+        self.ids.get(path_bytes(p)).copied()
+    }
+
     fn intern(&mut self, p: &Path) -> u32 {
-        if let Some(&id) = self.ids.get(p) {
+        if let Some(id) = self.id(p) {
             return id;
         }
         let id = u32::try_from(self.names.len())
@@ -1136,7 +1204,7 @@ impl PairCache {
             .expect("fewer than 2^32 - 1 distinct include paths");
         let arc: Arc<Path> = Arc::from(p);
         self.names.push(arc.clone());
-        self.ids.insert(arc, id);
+        self.ids.insert(PathKey(arc), id);
         id
     }
 }
@@ -1230,13 +1298,17 @@ fn virtual_answer(
         // Path's Eq and Hash compare components, which already drop interior
         // `.` and repeated `/`, so normalizing changes the key only when a
         // `.` or `..` component survives; otherwise this would allocate to
-        // ask the map the question it just answered.
-        let may_change = key.components().any(|c| {
-            matches!(
-                c,
-                std::path::Component::CurDir | std::path::Component::ParentDir
-            )
-        });
+        // ask the map the question it just answered. Either component starts
+        // the path or follows a `/`, so a key with neither byte pair is
+        // passed over without walking its components.
+        let bytes = path_bytes(key);
+        let may_change = (bytes.starts_with(b".") || bytes.windows(2).any(|w| w == b"/."))
+            && key.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::CurDir | std::path::Component::ParentDir
+                )
+            });
         if may_change {
             let normalized = lexical_normalize(key);
             if normalized != key {
