@@ -179,7 +179,7 @@ fn bfs_parse_includes_with_defines(
         // Get all files currently in the queue
         let current_batch: Vec<PathBuf> = queue.drain(..).collect();
 
-        // Process all files in the current batch in parallel
+        // Scan every file of the current level
         let sources_with_includes = all_sources_and_includes(
             current_batch.into_iter().map(Ok::<_, std::io::Error>),
             include_dirs,
@@ -298,9 +298,13 @@ where
     I: Iterator<Item = Result<PathBuf, E>>,
     E: Debug,
 {
-    let includes = Arc::new(Vec::from(includes));
-    let virtual_paths = Arc::new(virtual_paths.cloned());
-    let mut handles = Vec::new();
+    // In the calling thread, not a thread per file. Each level of the include
+    // walk used to spawn one OS thread per file, cache hits included, so
+    // concurrent discoveries put thousands of short-lived threads on the run
+    // queue. Every one allocates, so glibc spread them over hundreds of arenas
+    // that kept freed memory, and with a capped arena count they queued on the
+    // arena locks instead. Concurrency comes from the callers.
+    let mut scanned = Vec::new();
 
     for entry in paths {
         // The canonical path is where the CONTENT is read (a virtual or
@@ -313,7 +317,7 @@ where
         // spelling and the sandbox compile died at the dist one.
         let (spelled, path) = match entry {
             Ok(value) => {
-                let canon = canonicalize_cached(value.clone(), virtual_paths.as_ref().as_ref())
+                let canon = canonicalize_cached(value.clone(), virtual_paths)
                     .map_err(|e| anyhow!("{:?}", e))?
                     .ok_or(anyhow!(
                         "Required file not found {}",
@@ -323,13 +327,9 @@ where
             }
             Err(e) => return Err(anyhow!("{:?}", e)),
         };
-        let includes = includes.clone();
-        let virtual_paths = virtual_paths.clone();
-
-        handles.push(std::thread::spawn(move || {
+        scanned.push((move || {
             let (mut includes, dotdot_dirs) =
-                match extract_includes(&path, &spelled, &includes, virtual_paths.as_ref().as_ref())
-                {
+                match extract_includes(&path, &spelled, includes, virtual_paths) {
                     Ok(value) => value,
                     Err(e) => {
                         return Err(e);
@@ -364,12 +364,13 @@ where
                 macro_uses,
                 computed_unresolvable,
             })
-        }));
+        })());
     }
 
+    // Every file is scanned before the first error is returned, as when each
+    // had its own thread: a failure to canonicalize a later file still wins.
     let mut results = Vec::new();
-    for handle in handles {
-        let res = handle.join().map_err(|_| anyhow!("Join error"))?;
+    for res in scanned {
         results.push(res?);
     }
 
