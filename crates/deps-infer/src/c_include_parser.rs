@@ -1034,6 +1034,12 @@ mod virtual_lookup_agreement_tests {
                 "{tail} must resolve virtually through the second dir"
             );
         }
+        // `-I.` joins to `./nn-screen-gen/x.h`, a key only normalizing finds.
+        let dot = [PathBuf::from(".")];
+        assert_eq!(
+            super::resolve_first(&dot, Path::new("nn-screen-gen/x.h"), Some(&v)),
+            Some((&dot[0], PathBuf::from("nn-screen-gen/x.h")))
+        );
         assert!(v.for_tail(Path::new("y.h")).is_none());
         assert!(v.for_tail(Path::new("sub/..")).is_some());
     }
@@ -1469,6 +1475,47 @@ mod tests {
     /// reproduced at load 36. Recover the guard, so a red arm is the arm.
     fn scan_lock() -> std::sync::MutexGuard<'static, ()> {
         SCAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A MISS IS REMEMBERED PER DIR, NOT PER INCLUDE. The second search of
+    /// one spelling reads the first dir's miss from the memo and must still
+    /// go on to the dir that holds the header; a first search alone never
+    /// reads the memo back.
+    #[test]
+    fn a_remembered_miss_moves_on_to_the_next_dir() {
+        let scratch = Scratch::new("nn-memo-miss");
+        let d = scratch.0.clone();
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        std::fs::create_dir_all(d.join("b")).unwrap();
+        std::fs::write(d.join("b/x.h"), "").unwrap();
+        let heads = [d.join("a"), d.join("b")];
+        let want = std::fs::canonicalize(d.join("b/x.h")).unwrap();
+        for pass in ["first", "second"] {
+            assert_eq!(
+                super::resolve_first(&heads, Path::new("x.h"), None),
+                Some((&heads[1], want.clone())),
+                "{pass} search"
+            );
+        }
+    }
+
+    /// A VIRTUAL HIT THAT IS A DIRECTORY IS NO HEADER, and the search goes
+    /// on to the next dir as the compiler's does (`virtual_hit`).
+    #[test]
+    fn a_virtual_directory_falls_through_to_the_next_dir() {
+        let scratch = Scratch::new("nn-virt-dir");
+        let d = scratch.0.clone();
+        std::fs::create_dir_all(d.join("a/x.h")).unwrap();
+        std::fs::create_dir_all(d.join("b")).unwrap();
+        std::fs::write(d.join("b/x.h"), "").unwrap();
+        let vp = HashMap::from([(d.join("a/x.h"), d.join("a/x.h"))]);
+        let v = super::VirtualPaths::new(&vp);
+        let heads = [d.join("a"), d.join("b")];
+        let want = std::fs::canonicalize(d.join("b/x.h")).unwrap();
+        assert_eq!(
+            super::resolve_first(&heads, Path::new("x.h"), Some(&v)),
+            Some((&heads[1], want))
+        );
     }
 
     #[test]
