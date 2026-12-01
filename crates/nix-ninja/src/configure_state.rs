@@ -688,18 +688,24 @@ fn journal_edge(key: &str, drv: &str, inputs: &[String]) {
     let Some(dir) = dir else { return };
     let build_dir = PASS.lock().unwrap().as_ref().map(|p| p.build_dir.clone());
     let Some(build_dir) = build_dir else { return };
+    // HASHED BEFORE THE BUFFER IS LOCKED. A first-seen input is read whole
+    // (a directory walked), and every task-emitting thread shares this lock,
+    // so hashing under it serialized all emission on the tree's reads. The
+    // block still lands contiguous: it is pushed under one lock below.
+    let block: Vec<String> = inputs
+        .iter()
+        .filter(|p| !p.contains(['\n', '\t']))
+        .map(|p| {
+            // The hash is read now, as the task was given the file: by exit
+            // the tree may hold a hook's edit or placement's bytes instead.
+            // Absent now is unknown, which the exit check skips over.
+            let h = now_hash(&build_dir, p).unwrap_or_else(|| UNKNOWN.to_string());
+            format!("I\t{p}\t{h}")
+        })
+        .chain(std::iter::once(format!("E\t{key}\t{drv}")))
+        .collect();
     let mut buf = JOURNAL_BUF.lock().unwrap();
-    for p in inputs {
-        if p.contains(['\n', '\t']) {
-            continue;
-        }
-        // The hash is read now, as the task was given the file: by exit the
-        // tree may hold a hook's edit or placement's bytes instead. Absent
-        // now is unknown, which the exit check skips over.
-        let h = now_hash(&build_dir, p).unwrap_or_else(|| UNKNOWN.to_string());
-        buf.push(format!("I\t{p}\t{h}"));
-    }
-    buf.push(format!("E\t{key}\t{drv}"));
+    buf.extend(block);
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
