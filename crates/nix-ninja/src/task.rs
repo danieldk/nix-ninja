@@ -19176,6 +19176,17 @@ mod round_leaf_side_output_tests {
             Vec::new(),
         );
         assert_eq!(got, vec![root.join("src/lib")]);
+        // The same unit again answers from the memo, and must answer the same.
+        let again = with_transitive_climbs(
+            cmd,
+            &b,
+            Path::new("/nix/store"),
+            &seeds,
+            &[root.join("src/common/dbus/A.h")],
+            None,
+            Vec::new(),
+        );
+        assert_eq!(again, got, "a memoized climb must answer as the first did");
         // An input under the dir: the sandbox already has it.
         std::fs::write(root.join("src/lib/held.h"), "").unwrap();
         let held = with_transitive_climbs(
@@ -31663,35 +31674,60 @@ fn with_transitive_climbs(
     // begins with `..` has no prefix `dotdot_prefix` will name; joined onto
     // the build dir and normalized it is `<src>/src/lib`, whose climb is.
     let cmd_abs = absolute_include_dirs(cmdline, build_dir);
-    type ClimbMemo = std::sync::Mutex<HashMap<(String, PathBuf), Vec<PathBuf>>>;
-    static MEMO: std::sync::OnceLock<ClimbMemo> = std::sync::OnceLock::new();
+    // EACH INCLUDE-DIR LIST IS STORED ONCE. The memo was keyed by the list's
+    // whole text and the header, so every entry kept its own copy of a list
+    // that runs to kilobytes, and every lookup built one: retention grew with
+    // lists x headers x list length. The list is interned to an id, and the
+    // lock is taken once to read the unit's headers and once to add the new
+    // ones, rather than once or twice per header.
+    #[derive(Default)]
+    struct ClimbMemo {
+        lists: rustc_hash::FxHashMap<String, u32>,
+        climbs: rustc_hash::FxHashMap<u32, rustc_hash::FxHashMap<PathBuf, Vec<PathBuf>>>,
+    }
+    static MEMO: std::sync::OnceLock<std::sync::Mutex<ClimbMemo>> = std::sync::OnceLock::new();
     let memo = MEMO.get_or_init(Default::default);
     let inc_key: String = cmd_abs
         .split_whitespace()
         .filter(|t| t.starts_with("-I") || t.starts_with("-iquote") || t.starts_with("-isystem"))
         .collect::<Vec<_>>()
         .join(" ");
+    let (list, mut got) = {
+        let mut m = memo.lock().unwrap();
+        let next = u32::try_from(m.lists.len()).expect("fewer than 2^32 include-dir lists");
+        let list = *m.lists.entry(inc_key).or_insert(next);
+        let known = m.climbs.get(&list);
+        let got: Vec<Option<Vec<PathBuf>>> = scanned
+            .iter()
+            .map(|f| known.and_then(|k| k.get(f.as_path())).cloned())
+            .collect();
+        (list, got)
+    };
+    let mut fresh: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+    for (f, slot) in scanned.iter().zip(got.iter_mut()) {
+        if slot.is_none() {
+            let v = c_include_parser::seed_dotdot_dirs(
+                &cmd_abs,
+                std::slice::from_ref(f),
+                virtual_paths,
+            );
+            fresh.push((f.clone(), v.clone()));
+            *slot = Some(v);
+        }
+    }
+    if !fresh.is_empty() {
+        memo.lock()
+            .unwrap()
+            .climbs
+            .entry(list)
+            .or_default()
+            .extend(fresh);
+    }
     let mut cands: Vec<PathBuf> = Vec::new();
     let mut cand_seen: rustc_hash::FxHashSet<PathBuf> = rustc_hash::FxHashSet::default();
-    for f in &scanned {
-        let key = (inc_key.clone(), f.clone());
-        let hit = memo.lock().unwrap().get(&key).cloned();
-        let got = match hit {
-            Some(v) => v,
-            None => {
-                let v = c_include_parser::seed_dotdot_dirs(
-                    &cmd_abs,
-                    std::slice::from_ref(f),
-                    virtual_paths,
-                );
-                memo.lock().unwrap().insert(key, v.clone());
-                v
-            }
-        };
-        for d in got {
-            if cand_seen.insert(d.clone()) {
-                cands.push(d);
-            }
+    for d in got.into_iter().flatten().flatten() {
+        if cand_seen.insert(d.clone()) {
+            cands.push(d);
         }
     }
     if cands.is_empty() {
