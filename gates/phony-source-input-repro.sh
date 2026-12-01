@@ -64,8 +64,8 @@ set -e
 # The inputs list is in the derivation's env; count the two build paths.
 # `grep -c` prints 0 and exits 1 on no match; capture the count, drop the
 # status, and default to 0 so a missing grep cannot read as a match.
-has_x=$(grep -c ':\.\./a/x\.txt:' "$D/drv.json"); has_x=${has_x:-0}
-has_y=$(grep -c ':\.\./a/y\.txt:' "$D/drv.json"); has_y=${has_y:-0}
+has_x=$(grep -c ':\.\./a/x\.txt:' "$D/drv.json" || true); has_x=${has_x:-0}
+has_y=$(grep -c ':\.\./a/y\.txt:' "$D/drv.json" || true); has_y=${has_y:-0}
 set +e
 nix-ninja out.txt > "$D/build.log" 2>&1; brc=$?
 set -e
