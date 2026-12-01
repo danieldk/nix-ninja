@@ -1227,10 +1227,22 @@ fn virtual_answer(
         //
         // Second probe, not first: the verbatim hit is the common case and
         // already keyed, so a normalized path is built only when it misses.
-        let normalized = lexical_normalize(key);
-        if normalized != key {
-            if let Some(actual_path) = virtual_paths.get::<Path>(normalized.as_path()) {
-                return Some(virtual_hit(actual_path));
+        // Path's Eq and Hash compare components, which already drop interior
+        // `.` and repeated `/`, so normalizing changes the key only when a
+        // `.` or `..` component survives; otherwise this would allocate to
+        // ask the map the question it just answered.
+        let may_change = key.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
+        });
+        if may_change {
+            let normalized = lexical_normalize(key);
+            if normalized != key {
+                if let Some(actual_path) = virtual_paths.get::<Path>(normalized.as_path()) {
+                    return Some(virtual_hit(actual_path));
+                }
             }
         }
     }
