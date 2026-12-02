@@ -3862,6 +3862,7 @@ impl Runner {
             // file that is absent there is fatal. Same undeclared-read family
             // as the `--filelist` arm and the glib-mkenums reader.
             let gir_positional = gir_positional_sources_invocation(scanner_args);
+            let gir_gdump = in_tree_scanner_gdump(scanner_args, &self.config.build_dir);
             let protoc = protoc_invocation(&args);
             // Import roots the protoc reader resolves through; never carried
             // whole by the directory arm below.
@@ -4703,6 +4704,15 @@ impl Runner {
                             None => referenced.push(p),
                         }
                     }
+                }
+            }
+            // AN IN-TREE SCANNER READS ITS OWN BUILD TREE'S `gdump.c`.
+            if let Some(gdump) = &gir_gdump {
+                if let Some(df) = files
+                    .lookup(&gdump.to_string_lossy())
+                    .and_then(|fid| self.derived_files.get(&fid))
+                {
+                    input_set.insert(df.build_path.clone(), df.clone());
                 }
             }
             // A VALAC RUN RESOLVES EACH `--pkg` TO A `.vapi`, and the file it
@@ -32434,6 +32444,37 @@ fn meson_pickled_scanner_argv(cmdline: &str, build_dir: &Path) -> Option<Vec<Str
     argv
 }
 
+/// `giscanner/gdump.c` beside the build-tree `tools/` of a `g-ir-scanner`
+/// that runs FROM THE BUILD TREE, build-relative; None for an installed
+/// scanner and for any other command. gobject-introspection's tool template
+/// takes its "running uninstalled inside meson" branch there and reads
+/// `<build>/giscanner/gdump.c` if it is a file, else the not-yet-installed
+/// datadir: its `gir-utility` test target declares only its library and the
+/// typelibs, never `gdump`, and task `7mkqmvhy` died `Couldn't find
+/// '<$dev>/share/gobject-introspection-1.0/gdump.c'`. Real ninja finds the
+/// file on disk by ordering. Carried only where the graph produces it.
+fn in_tree_scanner_gdump(args: &[String], build_dir: &Path) -> Option<PathBuf> {
+    let program = args
+        .iter()
+        .find(|a| a.rsplit('/').next() == Some("g-ir-scanner"))?;
+    let tools = Path::new(program).parent()?;
+    let tools = if tools.is_absolute() {
+        tools.strip_prefix(build_dir).ok()?
+    } else {
+        tools
+    };
+    let root = tools.parent()?;
+    if tools.file_name()? != "tools"
+        || root
+            .components()
+            .next()
+            .is_some_and(|c| c == std::path::Component::ParentDir)
+    {
+        return None;
+    }
+    Some(root.join("giscanner/gdump.c"))
+}
+
 /// The `cmd_args` list of a meson `ExecutableSerialisation` pickle, read by
 /// walking its opcodes, never by running it. Meson writes the object with
 /// `pickle.dump` at protocol 4 and `cmd_args` is its first field, so the walk
@@ -37255,6 +37296,34 @@ mod meson_pickle_tests {
             meson_pickle_cmd_args(&pickle_keyed("cmd_argz", &ab, true)),
             None
         );
+    }
+
+    /// Task `7mkqmvhy`'s program, and the CONTROLS: an installed scanner, a
+    /// build-tree program not under `tools/`, a climb out of the build dir,
+    /// and a command with no scanner name nothing.
+    #[test]
+    fn an_in_tree_scanner_reads_its_build_trees_gdump() {
+        let build = Path::new("/build/gobject-introspection-1.86.0/build");
+        let argv = |s: &str| shell_words::split(s).unwrap();
+        assert_eq!(
+            in_tree_scanner_gdump(
+                &argv("/build/gobject-introspection-1.86.0/build/tools/g-ir-scanner --quiet --output=tests/scanner/Utility-1.0.gir"),
+                build
+            ),
+            Some(PathBuf::from("giscanner/gdump.c"))
+        );
+        assert_eq!(
+            in_tree_scanner_gdump(&argv("python3 sub/tools/g-ir-scanner x.c"), build),
+            Some(PathBuf::from("sub/giscanner/gdump.c"))
+        );
+        for cmd in [
+            "/nix/store/8xflmr65-gobject-introspection-1.86.0-dev/bin/g-ir-scanner x.c",
+            "/build/gobject-introspection-1.86.0/build/bin/g-ir-scanner x.c",
+            "../tools/g-ir-scanner x.c",
+            "/build/gobject-introspection-1.86.0/build/tools/g-ir-compiler x.gir",
+        ] {
+            assert_eq!(in_tree_scanner_gdump(&argv(cmd), build), None, "{cmd}");
+        }
     }
 
     /// The failing shape end to end, on a tree of its own: the pickled
