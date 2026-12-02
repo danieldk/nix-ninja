@@ -2377,17 +2377,36 @@ impl Runner {
             // gnome-desktop 44.5 and colord 1.4.8 in the round of
             // 2026-10-16); the first version took only an absolute spelling
             // and dropped the real one in silence.
-            let incs: Vec<FileId> = gir_included_girs(cmd)
+            // A pickled scanner's flags are only in its pickle.
+            let pickled = meson_pickled_scanner_argv(cmd, &self.config.build_dir);
+            let on_graph = |p: &PathBuf| {
+                let rel = if p.is_absolute() {
+                    p.strip_prefix(&self.config.build_dir).ok()?
+                } else {
+                    p.as_path()
+                };
+                files.lookup(&rel.to_string_lossy())
+            };
+            let mut incs: Vec<FileId> = match &pickled {
+                Some(argv) => gir_included_girs(&shell_words::join(argv)),
+                None => gir_included_girs(cmd),
+            }
+            .iter()
+            .filter_map(on_graph)
+            .collect();
+            // An include named, not pathed, counts only where the graph
+            // PRODUCES the gir: an installed one is already an input.
+            let named_argv = pickled
+                .or_else(|| shell_words::split(cmd).ok())
+                .unwrap_or_default();
+            for fid in gir_named_include_candidates(&named_argv)
                 .iter()
-                .filter_map(|p| {
-                    let rel = if p.is_absolute() {
-                        p.strip_prefix(&self.config.build_dir).ok()?
-                    } else {
-                        p.as_path()
-                    };
-                    files.lookup(&rel.to_string_lossy())
-                })
-                .collect();
+                .filter_map(on_graph)
+            {
+                if files.by_id[fid].input.is_some() && !incs.contains(&fid) {
+                    incs.push(fid);
+                }
+            }
             if !incs.is_empty() {
                 for fid in build.outs() {
                     if files.by_id[*fid].name.ends_with(".gir") {
@@ -13935,10 +13954,77 @@ fn gir_included_girs(cmdline: &str) -> Vec<PathBuf> {
     out
 }
 
+/// The girs a `g-ir-scanner` command includes BY NAME that may be in-tree:
+/// `<dir>/<Name-V>.gir` for every `--include=<Name-V>` against every
+/// `--add-include-path` dir, as spelled. gobject-introspection's own test
+/// girs name an in-tree gir this way (`--include=Utility-1.0
+/// --add-include-path <build>/tests/scanner`), and so do CMake's
+/// introspection macros; `g-ir-doc-tool` on `Regress-1.0.gir` then died
+/// `Couldn't find include 'Utility-1.0.gir'` (task `xmcns4d9`). Most
+/// candidates name nothing in the graph; the caller keeps only a gir the
+/// graph PRODUCES, so an installed include adds nothing.
+fn gir_named_include_candidates(args: &[String]) -> Vec<PathBuf> {
+    if !args.iter().any(|a| a.contains("g-ir-scanner")) {
+        return Vec::new();
+    }
+    let (mut names, mut dirs) = (Vec::new(), Vec::new());
+    let mut words = args.iter();
+    while let Some(w) = words.next() {
+        let (flag, inline) = match w.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (w.as_str(), None),
+        };
+        let into = match flag {
+            "--include" => &mut names,
+            "--add-include-path" => &mut dirs,
+            _ => continue,
+        };
+        if let Some(v) = inline.or_else(|| words.next().map(String::as_str)) {
+            if !v.is_empty() {
+                into.push(v.to_string());
+            }
+        }
+    }
+    dirs.iter()
+        .flat_map(|d| {
+            names
+                .iter()
+                .map(move |n| Path::new(d).join(format!("{n}.gir")))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod gir_included_girs_tests {
-    use super::gir_included_girs;
-    use std::path::Path;
+    use super::{gir_included_girs, gir_named_include_candidates};
+    use std::path::{Path, PathBuf};
+
+    /// gobject-introspection's Regress edge: an in-tree include by name, both
+    /// flag spellings. The CONTROL: a command that is not a scanner names
+    /// nothing, nor does a scanner with no include path.
+    #[test]
+    fn a_named_include_is_sought_in_every_include_path() {
+        let argv = |s: &str| shell_words::split(s).unwrap();
+        let got = gir_named_include_candidates(&argv(
+            "/b/tools/g-ir-scanner --add-include-path /b/gir --add-include-path=/b/tests/scanner \
+             --include=Gio-2.0 --include Utility-1.0 --output=tests/scanner/Regress-1.0.gir",
+        ));
+        assert_eq!(
+            got,
+            [
+                "/b/gir/Gio-2.0.gir",
+                "/b/gir/Utility-1.0.gir",
+                "/b/tests/scanner/Gio-2.0.gir",
+                "/b/tests/scanner/Utility-1.0.gir"
+            ]
+            .map(PathBuf::from)
+        );
+        assert!(gir_named_include_candidates(&argv(
+            "g-ir-compiler --add-include-path /b/gir --include=Gio-2.0 x.gir"
+        ))
+        .is_empty());
+        assert!(gir_named_include_candidates(&argv("g-ir-scanner --include=Gio-2.0")).is_empty());
+    }
 
     /// gnome-desktop's scanner edge for GnomeBG, as meson spells it, plus a
     /// `g-ir-compiler` line that must contribute nothing (the compiler
