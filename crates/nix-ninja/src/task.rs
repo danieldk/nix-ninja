@@ -5245,6 +5245,8 @@ impl Runner {
                 .get_or_insert_with(|| produced_ext_modules_by_dir(files));
             let mut carry: Vec<FileId> = Vec::new();
             for dir in &py_dirs {
+                // A top-level `.py` reports its dir as `.`; the index keys
+                // a top-level node under the empty parent.
                 let Some(mods) = index.get(dir.strip_prefix(".").unwrap_or(dir)) else {
                     continue;
                 };
@@ -13962,7 +13964,8 @@ fn gir_included_girs(cmdline: &str) -> Vec<PathBuf> {
 /// introspection macros; `g-ir-doc-tool` on `Regress-1.0.gir` then died
 /// `Couldn't find include 'Utility-1.0.gir'` (task `xmcns4d9`). Most
 /// candidates name nothing in the graph; the caller keeps only a gir the
-/// graph PRODUCES, so an installed include adds nothing.
+/// graph PRODUCES, so an installed include adds nothing, and a produced one
+/// becomes an input of every task that reads a gir this edge writes.
 fn gir_named_include_candidates(args: &[String]) -> Vec<PathBuf> {
     if !args
         .iter()
@@ -21270,29 +21273,6 @@ fn upload_referenced_file(
     Ok(out)
 }
 
-/// The directory a relative path lives in, as a path that can be OPENED.
-///
-/// `Path::parent` of a bare relative name answers `Some("")`, not `None`,
-/// and `read_dir("")` is ENOENT - so a python script named with no directory
-/// component failed the whole build with a message naming no file:
-///
-/// ```text
-/// read_dir() for python closure: No such file or directory (os error 2)
-/// ```
-///
-/// openh264 2.6.0, 2026-09-01. The empty parentheses in that message are
-/// what identify it; the error otherwise reads as a missing interpreter.
-///
-/// FIXED AT ONE CALL SITE AND NOT THE OTHERS, WHICH IS WHY IT CAME BACK.
-/// openh264 failed identically at the revision carrying that fix, because
-/// FOUR places take a parent and hand it to a directory read: the script
-/// closure's seed, the per-task python sibling pass, and two argument sweeps
-/// that upload a referenced file's directory. A defect found once is a class,
-/// and this one was only ever repaired in the member that reported it.
-///
-/// A bare name resolves against the process working directory, which the
-/// driver sets to the build directory at startup, so `.` is what the name
-/// already meant.
 /// The python extension modules the graph PRODUCES, keyed by directory:
 /// every produced `<module>.so` or `<module>.<abi tag>.so`, with its module
 /// name. A shared library has the same shape, which is harmless: it is
@@ -21384,6 +21364,29 @@ fn import_line_segments(body: &str) -> Vec<String> {
     out
 }
 
+/// The directory a relative path lives in, as a path that can be OPENED.
+///
+/// `Path::parent` of a bare relative name answers `Some("")`, not `None`,
+/// and `read_dir("")` is ENOENT - so a python script named with no directory
+/// component failed the whole build with a message naming no file:
+///
+/// ```text
+/// read_dir() for python closure: No such file or directory (os error 2)
+/// ```
+///
+/// openh264 2.6.0, 2026-09-01. The empty parentheses in that message are
+/// what identify it; the error otherwise reads as a missing interpreter.
+///
+/// FIXED AT ONE CALL SITE AND NOT THE OTHERS, WHICH IS WHY IT CAME BACK.
+/// openh264 failed identically at the revision carrying that fix, because
+/// FOUR places take a parent and hand it to a directory read: the script
+/// closure's seed, the per-task python sibling pass, and two argument sweeps
+/// that upload a referenced file's directory. A defect found once is a class,
+/// and this one was only ever repaired in the member that reported it.
+///
+/// A bare name resolves against the process working directory, which the
+/// driver sets to the build directory at startup, so `.` is what the name
+/// already meant.
 fn parent_dir_or_here(path: &Path) -> PathBuf {
     match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
