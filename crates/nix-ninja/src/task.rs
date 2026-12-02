@@ -1665,6 +1665,10 @@ pub struct Runner {
     /// a consumer depending on ONE of them gets the co-outputs too, since
     /// tools follow a declared output to files written beside it.
     co_outputs: HashMap<FileId, Vec<FileId>>,
+    /// Python extension modules the graph produces, by directory, with
+    /// each one's module name; built on the first task carrying a `.py`
+    /// (`produced_ext_modules_by_dir`).
+    ext_modules_by_dir: Option<HashMap<PathBuf, Vec<(FileId, String)>>>,
     /// A shared library -> the soname links an edge of THIS build makes for
     /// it (`soname_link_edge`). A link against a library whose `DT_NEEDED`
     /// names the soname needs the link placed, and the edge that makes it
@@ -1886,6 +1890,7 @@ impl Runner {
             stamp_records_merged: Vec::new(),
             stamp_files: Default::default(),
             co_outputs: HashMap::new(),
+            ext_modules_by_dir: None,
             soname_links: HashMap::new(),
             gir_includes: HashMap::new(),
             path_defines: HashMap::new(),
@@ -5195,6 +5200,42 @@ impl Runner {
                 && Path::new(&i.build_path).is_file()
             {
                 py_dirs.insert(parent_dir_or_here(&i.build_path));
+            }
+        }
+        // A COMPILED EXTENSION A CARRIED PACKAGE IMPORTS is produced by
+        // another edge, so the walk below (`.py` on disk) never carries it,
+        // and an edge reaching that edge only through ordering does not
+        // declare it: gobject-introspection 1.86.0's `everything` target
+        // depends on the typelibs alone, its in-tree g-ir-scanner imports
+        // `giscanner._giscanner`, and task `iyrml7b4` died `No module named
+        // 'giscanner._giscanner'`. Real ninja finds the module on disk.
+        // Carried only where a `.py` beside it imports its name.
+        if !py_dirs.is_empty() {
+            let index = self
+                .ext_modules_by_dir
+                .get_or_insert_with(|| produced_ext_modules_by_dir(files));
+            let mut carry: Vec<FileId> = Vec::new();
+            for dir in &py_dirs {
+                let Some(mods) = index.get(dir.strip_prefix(".").unwrap_or(dir)) else {
+                    continue;
+                };
+                let imported = python_imported_segments(&self.config.build_dir.join(dir));
+                carry.extend(
+                    mods.iter()
+                        .filter(|(_, module)| imported.contains(module))
+                        .map(|(fid, _)| *fid),
+                );
+            }
+            while let Some(fid) = carry.pop() {
+                if let Some(df) = self.derived_files.get(&fid) {
+                    if input_set.contains_key(&df.build_path) {
+                        continue;
+                    }
+                    input_set.insert(df.build_path.clone(), df.clone());
+                    if let Some(sibs) = self.co_outputs.get(&fid) {
+                        carry.extend(sibs.iter().filter(|s| **s != fid));
+                    }
+                }
             }
         }
         static PY_SIB_FILLED: std::sync::OnceLock<
@@ -21148,6 +21189,97 @@ fn upload_referenced_file(
 /// A bare name resolves against the process working directory, which the
 /// driver sets to the build directory at startup, so `.` is what the name
 /// already meant.
+/// The python extension modules the graph PRODUCES, keyed by directory:
+/// every produced `<module>.so` or `<module>.<abi tag>.so`, with its module
+/// name. A shared library has the same shape, which is harmless: it is
+/// carried only where a `.py` beside it imports its name.
+fn produced_ext_modules_by_dir(
+    files: &graph::GraphFiles,
+) -> HashMap<PathBuf, Vec<(FileId, String)>> {
+    let mut out: HashMap<PathBuf, Vec<(FileId, String)>> = HashMap::new();
+    for fid in files.by_id.all_ids() {
+        let node = &files.by_id[fid];
+        if node.input.is_none() {
+            continue;
+        }
+        if let Some(module) = ext_module_name(Path::new(&node.name)) {
+            let dir = Path::new(&node.name).parent().unwrap_or(Path::new(""));
+            out.entry(dir.to_path_buf())
+                .or_default()
+                .push((fid, module));
+        }
+    }
+    out
+}
+
+/// `_giscanner` for `_giscanner.cpython-313-x86_64-linux-gnu.so` and for
+/// `_giscanner.so`; None for anything not ending `.so` or whose stem is not
+/// a python identifier.
+fn ext_module_name(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?.strip_suffix(".so")?;
+    let module = name.split('.').next()?;
+    let ident = !module.is_empty()
+        && !module.starts_with(|c: char| c.is_ascii_digit())
+        && module
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    ident.then(|| module.to_string())
+}
+
+/// Every name an `import` or `from` line of a `.py` in DIR mentions: each
+/// dotted segment and each imported name, so `from giscanner._giscanner
+/// import X`, `from . import _giscanner` and `import a._giscanner as s` all
+/// yield `_giscanner`. Over-collecting is safe: the set is only intersected
+/// with the names of modules the graph produces beside these files.
+fn python_imported_segments(dir: &Path) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().is_none_or(|e| e != "py") {
+            continue;
+        }
+        let Ok(body) = fs::read_to_string(&p) else {
+            continue;
+        };
+        out.extend(import_line_segments(&body));
+    }
+    out
+}
+
+fn import_line_segments(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    // Inside a parenthesised `from x import (` list that spans lines.
+    let mut open = false;
+    for line in body.lines() {
+        let line = line.trim_start();
+        let rest = if open {
+            line
+        } else if let Some(r) = line
+            .strip_prefix("import ")
+            .or_else(|| line.strip_prefix("from "))
+        {
+            r
+        } else {
+            continue;
+        };
+        let rest = rest.split('#').next().unwrap_or("");
+        open = if open {
+            !rest.contains(')')
+        } else {
+            rest.contains('(') && !rest.contains(')')
+        };
+        for t in rest.split([' ', '.', ',', '(', ')', '\t']) {
+            if !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                out.push(t.to_string());
+            }
+        }
+    }
+    out
+}
+
 fn parent_dir_or_here(path: &Path) -> PathBuf {
     match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -36946,6 +37078,94 @@ mod gir_header_closure_tests {
             "{got:?}"
         );
         assert!(bare.is_empty(), "{bare:?}");
+    }
+}
+
+#[cfg(test)]
+mod produced_ext_module_tests {
+    use super::*;
+
+    fn graph_of(text: &str) -> n2::graph::Graph {
+        let mut loader = n2::load::Loader::new();
+        let mut content = text.as_bytes().to_vec();
+        content.push(0);
+        loader
+            .parse(PathBuf::from("build.ninja"), &content)
+            .unwrap();
+        loader.graph
+    }
+
+    /// gobject-introspection 1.86.0's shape: the extension module is an edge's
+    /// output beside configure-time `.py` copies. A source file on disk, a
+    /// produced non-`.so`, and a library whose stem is not an identifier are
+    /// not modules.
+    #[test]
+    fn the_index_holds_produced_extension_modules_by_directory() {
+        let g = graph_of(
+            "
+rule cc
+  command = cc $in -o $out
+build giscanner/_giscanner.cpython-313-x86_64-linux-gnu.so: cc giscanner/giscannermodule.c
+build giscanner/_plain.so: cc giscanner/plain.c
+build giscanner/gen.py: cc giscanner/gen.in
+build lib/libfoo-1.0.so: cc lib/foo.c
+build giscanner/user: cc giscanner/_vendored.so
+",
+        );
+        let index = produced_ext_modules_by_dir(&g.files);
+        let mut mods: Vec<&str> = index[Path::new("giscanner")]
+            .iter()
+            .map(|(_, m)| m.as_str())
+            .collect();
+        mods.sort();
+        // `_vendored.so` is an INPUT only: on disk, never produced.
+        assert_eq!(mods, ["_giscanner", "_plain"]);
+        assert!(!index.contains_key(Path::new("lib")), "{index:?}");
+        assert_eq!(ext_module_name(Path::new("giscannermodule.c")), None);
+        assert_eq!(ext_module_name(Path::new("9x.so")), None);
+    }
+
+    /// The import spellings that load a sibling extension, and the CONTROL:
+    /// a file mentioning the name outside an import line names nothing.
+    #[test]
+    fn import_lines_name_the_extension_in_every_spelling() {
+        for line in [
+            "from giscanner._giscanner import SourceScanner as CSourceScanner",
+            "    from . import _giscanner",
+            "from ._giscanner import X  # a comment naming nothing",
+            "import giscanner._giscanner as s",
+            "from giscanner import (\n_giscanner",
+        ] {
+            assert!(
+                import_line_segments(line).contains(&"_giscanner".to_string()),
+                "{line}"
+            );
+        }
+        for body in [
+            "x = '_giscanner'\n# import _giscanner?",
+            "from a import (b)\n_giscanner = 1",
+            "from a import (\nb)\n_giscanner = 1",
+            "from a import b  # _giscanner",
+        ] {
+            assert!(
+                !import_line_segments(body).contains(&"_giscanner".to_string()),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_directory_read_collects_only_py_import_lines() {
+        let d = Scratch::new(format!("nn-ext-import-{}", std::process::id()));
+        fs::write(
+            d.join("sourcescanner.py"),
+            "from giscanner._giscanner import S\n",
+        )
+        .unwrap();
+        fs::write(d.join("notes.txt"), "import _other\n").unwrap();
+        let got = python_imported_segments(&d);
+        assert!(got.contains("_giscanner"), "{got:?}");
+        assert!(!got.contains("_other"), "{got:?}");
     }
 }
 
