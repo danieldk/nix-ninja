@@ -88,21 +88,35 @@ pub fn entries(graph: &Graph, build_dir: &Path, expand_rspfile: bool) -> Vec<Ent
     out
 }
 
-/// ninja's `EvaluateCommandWithRspfile`: the FIRST occurrence of the
-/// rspfile path, and only when an `@` precedes it, becomes the content with
-/// each newline turned into a space. Any other command is returned as is,
-/// because a path named without `@` is the file itself, not its expansion.
+/// ninja's `EvaluateCommandWithRspfile` (src/ninja.cc): the FIRST occurrence
+/// of the rspfile path is replaced, together with the prefix naming it, by
+/// the content with each newline turned into a space. The prefixes are `@`,
+/// `-f ` and `--option-file=`, tried in that order; as in ninja, the two
+/// word prefixes count only where their FIRST occurrence in the command sits
+/// directly before the path. Any other command is returned as is, because a
+/// path named any other way is the file itself, not its expansion.
 fn with_rspfile_expanded(cmdline: &str, rsp: &RspFile) -> String {
     let path = rsp.path.to_string_lossy();
-    match cmdline.find(path.as_ref()) {
-        Some(i) if i > 0 && cmdline.as_bytes()[i - 1] == b'@' => format!(
-            "{}{}{}",
-            &cmdline[..i - 1],
-            rsp.content.replace('\n', " "),
-            &cmdline[i + path.len()..]
-        ),
-        _ => cmdline.to_string(),
-    }
+    let Some(i) = cmdline.find(path.as_ref()).filter(|&i| i > 0) else {
+        return cmdline.to_string();
+    };
+    let first_at = |prefix: &str| {
+        i.checked_sub(prefix.len())
+            .filter(|&p| cmdline.find(prefix) == Some(p))
+    };
+    let start = if cmdline.as_bytes()[i - 1] == b'@' {
+        i - 1
+    } else if let Some(p) = first_at("-f ").or_else(|| first_at("--option-file=")) {
+        p
+    } else {
+        return cmdline.to_string();
+    };
+    format!(
+        "{}{}{}",
+        &cmdline[..start],
+        rsp.content.replace('\n', " "),
+        &cmdline[i + path.len()..]
+    )
 }
 
 /// Serialise entries as the JSON array `compile_commands.json` is defined to
@@ -279,5 +293,31 @@ build r.o: cc_rsp r.c
         );
         assert_eq!(with_rspfile_expanded("tool o.rsp", &rsp), "tool o.rsp");
         assert_eq!(with_rspfile_expanded("o.rsp first", &rsp), "o.rsp first");
+    }
+
+    /// ninja's other two spellings, and its rule that a word prefix counts
+    /// only at its FIRST occurrence: a `-f ` earlier in the command disarms
+    /// the one before the path, exactly as `command.find("-f ")` does there.
+    #[test]
+    fn option_file_and_dash_f_spellings() {
+        let rsp = RspFile {
+            path: PathBuf::from("o.rsp"),
+            content: "-DA".into(),
+        };
+        assert_eq!(with_rspfile_expanded("t -f o.rsp x", &rsp), "t -DA x");
+        assert_eq!(
+            with_rspfile_expanded("t --option-file=o.rsp", &rsp),
+            "t -DA"
+        );
+        assert_eq!(
+            with_rspfile_expanded("t -f a -f o.rsp", &rsp),
+            "t -f a -f o.rsp"
+        );
+        assert_eq!(with_rspfile_expanded("t -g o.rsp", &rsp), "t -g o.rsp");
+        let wide = RspFile {
+            path: PathBuf::from("ø/o.rsp"),
+            content: "é".into(),
+        };
+        assert_eq!(with_rspfile_expanded("ç @ø/o.rsp ü", &wide), "ç é ü");
     }
 }

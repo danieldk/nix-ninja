@@ -40,12 +40,11 @@ pub struct Cli {
     ///
     /// Accepted rather than merely tolerated, because meson passes it. It
     /// sends `-t compdb -x <rules>` to any ninja advertising >= 1.9
-    /// (`generate_compdb` in mesonbuild/backend/ninjabackend.py) and we
-    /// advertise 1.8.2, so today it is never sent. THE MOMENT THE VERSION
-    /// STRING GOES UP THIS FLAG ARRIVES, and until 2026-08-30 clap rejected
-    /// it with exit 2 - meson catches that, warns "Could not create
-    /// compilation database", and carries on with no file at all. Measured
-    /// before the version bump rather than discovered after it.
+    /// (`generate_compdb` in mesonbuild/backend/ninjabackend.py), and
+    /// `--version` answers 1.10.0, so every meson configure sends it. Until
+    /// 2026-08-30 clap rejected it with exit 2 - meson catches that, warns
+    /// "Could not create compilation database", and carries on with no file
+    /// at all. `subtool::compdb` expands the rspfile as ninja does.
     #[arg(short = 'x', default_value = "false")]
     pub expand_rspfile: bool,
 
