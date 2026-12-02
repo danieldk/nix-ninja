@@ -17,7 +17,7 @@
 //! off `load_file` and never opens an RPC connection.
 
 use anyhow::Result;
-use n2::graph::Graph;
+use n2::graph::{Graph, RspFile};
 use std::path::Path;
 
 /// One `compile_commands.json` entry, in the fields the format requires.
@@ -39,7 +39,11 @@ pub struct Entry {
 /// up by `file` - but ACCEPTING an argument and quietly not applying it is
 /// not, so `run` says so on stderr rather than letting the caller believe a
 /// filter took effect.
-pub fn entries(graph: &Graph, build_dir: &Path) -> Vec<Entry> {
+///
+/// `expand_rspfile` is ninja's `-x`: an `@<rspfile>` in the command is
+/// replaced by the response file's content, so the entry carries the flags
+/// the compiler really receives.
+pub fn entries(graph: &Graph, build_dir: &Path, expand_rspfile: bool) -> Vec<Entry> {
     let directory = build_dir.to_string_lossy().into_owned();
     let mut out = Vec::new();
     for id in graph.builds.all_ids() {
@@ -71,13 +75,34 @@ pub fn entries(graph: &Graph, build_dir: &Path) -> Vec<Entry> {
         let Some(first) = build.dependencies.explicit_ins().first() else {
             continue;
         };
+        let command = match (&build.rspfile, expand_rspfile) {
+            (Some(rsp), true) => with_rspfile_expanded(cmdline, rsp),
+            _ => cmdline.clone(),
+        };
         out.push(Entry {
             directory: directory.clone(),
-            command: cmdline.clone(),
+            command,
             file: graph.file(*first).path().to_string_lossy().into_owned(),
         });
     }
     out
+}
+
+/// ninja's `EvaluateCommandWithRspfile`: the FIRST occurrence of the
+/// rspfile path, and only when an `@` precedes it, becomes the content with
+/// each newline turned into a space. Any other command is returned as is,
+/// because a path named without `@` is the file itself, not its expansion.
+fn with_rspfile_expanded(cmdline: &str, rsp: &RspFile) -> String {
+    let path = rsp.path.to_string_lossy();
+    match cmdline.find(path.as_ref()) {
+        Some(i) if i > 0 && cmdline.as_bytes()[i - 1] == b'@' => format!(
+            "{}{}{}",
+            &cmdline[..i - 1],
+            rsp.content.replace('\n', " "),
+            &cmdline[i + path.len()..]
+        ),
+        _ => cmdline.to_string(),
+    }
 }
 
 /// Serialise entries as the JSON array `compile_commands.json` is defined to
@@ -102,17 +127,6 @@ pub fn to_json(entries: &[Entry]) -> Result<String> {
 /// Print the database. `rules` are the trailing arguments ninja would treat as
 /// rule names to filter by.
 pub fn run(graph: &Graph, build_dir: &Path, rules: &[String], expand_rspfile: bool) -> Result<()> {
-    if expand_rspfile {
-        // DEFER(the version string goes to 1.9 or above, at which point meson
-        // starts sending this on every configure): -x asks for the rspfile's
-        // contents to be spliced into the emitted command, so an entry for an
-        // edge that uses one is INCOMPLETE without it. Saying so is the
-        // difference between a known gap and a wrong answer sitting in a file
-        // a tool will trust.
-        eprintln!(
-            "nix-ninja: -t compdb -x accepted, but rspfile contents are NOT              expanded; entries for edges using an rspfile are incomplete"
-        );
-    }
     if !rules.is_empty() {
         eprintln!(
             "nix-ninja: -t compdb cannot filter by rule name ({}), so every \
@@ -121,7 +135,7 @@ pub fn run(graph: &Graph, build_dir: &Path, rules: &[String], expand_rspfile: bo
             rules.join(" ")
         );
     }
-    let entries = entries(graph, build_dir);
+    let entries = entries(graph, build_dir, expand_rspfile);
     eprintln!("nix-ninja: -t compdb emitted {} entries", entries.len());
     println!("{}", to_json(&entries)?);
     Ok(())
@@ -175,7 +189,7 @@ build all: phony prog
     #[test]
     fn keys_on_the_first_explicit_input() {
         let loader = graph_of(NINJA);
-        let es = entries(&loader.graph, &PathBuf::from("/build"));
+        let es = entries(&loader.graph, &PathBuf::from("/build"), false);
         let a = es.iter().find(|e| e.command.contains("a.c")).unwrap();
         assert_eq!(a.file, "a.c");
         assert!(
@@ -189,7 +203,7 @@ build all: phony prog
     #[test]
     fn emits_only_dependency_scanning_edges() {
         let loader = graph_of(NINJA);
-        let es = entries(&loader.graph, &PathBuf::from("/build"));
+        let es = entries(&loader.graph, &PathBuf::from("/build"), false);
         assert!(
             !es.iter().any(|e| e.file == "prog"),
             "phony edge emitted: {es:#?}"
@@ -208,7 +222,7 @@ build all: phony prog
     #[test]
     fn directory_is_the_build_dir() {
         let loader = graph_of(NINJA);
-        let es = entries(&loader.graph, &PathBuf::from("/somewhere/build"));
+        let es = entries(&loader.graph, &PathBuf::from("/somewhere/build"), false);
         assert!(es.iter().all(|e| e.directory == "/somewhere/build"));
     }
 
@@ -228,5 +242,42 @@ build all: phony prog
         assert_eq!(arr[0]["file"], "x.c");
         assert_eq!(arr[0]["directory"], "/build");
         assert_eq!(arr[0]["command"], es[0].command);
+    }
+
+    /// `-x` splices the response file into the entry, as ninja does; meson
+    /// sends `-x` to anything advertising 1.9 or newer, so this runs on every
+    /// meson configure. The control is the same graph without `-x`.
+    #[test]
+    fn x_expands_an_at_rspfile_and_only_with_x() {
+        let loader = graph_of(
+            "
+rule cc_rsp
+  command = cc @$out.rsp -c $in -o $out
+  depfile = $out.d
+  rspfile = $out.rsp
+  rspfile_content = -DA -Iinc
+build r.o: cc_rsp r.c
+",
+        );
+        let x = entries(&loader.graph, &PathBuf::from("/build"), true);
+        assert_eq!(x[0].command, "cc -DA -Iinc -c r.c -o r.o", "{x:#?}");
+        let plain = entries(&loader.graph, &PathBuf::from("/build"), false);
+        assert_eq!(plain[0].command, "cc @r.o.rsp -c r.c -o r.o");
+    }
+
+    /// Newlines become spaces, and a path named WITHOUT `@` is the file
+    /// itself (ninja leaves the command alone).
+    #[test]
+    fn rspfile_newlines_and_a_bare_path() {
+        let rsp = RspFile {
+            path: PathBuf::from("o.rsp"),
+            content: "a.o\nb.o\n".into(),
+        };
+        assert_eq!(
+            with_rspfile_expanded("ld @o.rsp -o p", &rsp),
+            "ld a.o b.o  -o p"
+        );
+        assert_eq!(with_rspfile_expanded("tool o.rsp", &rsp), "tool o.rsp");
+        assert_eq!(with_rspfile_expanded("o.rsp first", &rsp), "o.rsp first");
     }
 }
