@@ -2378,7 +2378,7 @@ impl Runner {
             // 2026-10-16); the first version took only an absolute spelling
             // and dropped the real one in silence.
             // A pickled scanner's flags are only in its pickle.
-            let pickled = meson_pickled_scanner_argv(cmd, &self.config.build_dir);
+            let pickled = meson_pickled_scanner_argv(cmd, &self.config.build_dir, false);
             let on_graph = |p: &PathBuf| {
                 let rel = if p.is_absolute() {
                     p.strip_prefix(&self.config.build_dir).ok()?
@@ -3870,7 +3870,7 @@ impl Runner {
             let licenses_args = args.clone();
             // A SCANNER MESON PICKLED names nothing on the command line; the
             // gir readers below read the pickle's argv instead.
-            let gir_pickled = meson_pickled_scanner_argv(cmdline, &self.config.build_dir);
+            let gir_pickled = meson_pickled_scanner_argv(cmdline, &self.config.build_dir, true);
             let scanner_args = gir_pickled.as_deref().unwrap_or(&args);
             let gir_filelists = gir_filelist_invocation(scanner_args);
             // A `g-ir-scanner` RUN NAMES ITS SOURCES POSITIONALLY when the edge
@@ -13964,7 +13964,10 @@ fn gir_included_girs(cmdline: &str) -> Vec<PathBuf> {
 /// candidates name nothing in the graph; the caller keeps only a gir the
 /// graph PRODUCES, so an installed include adds nothing.
 fn gir_named_include_candidates(args: &[String]) -> Vec<PathBuf> {
-    if !args.iter().any(|a| a.contains("g-ir-scanner")) {
+    if !args
+        .iter()
+        .any(|a| a.rsplit('/').next() == Some("g-ir-scanner"))
+    {
         return Vec::new();
     }
     let (mut names, mut dirs) = (Vec::new(), Vec::new());
@@ -14024,6 +14027,11 @@ mod gir_included_girs_tests {
         ))
         .is_empty());
         assert!(gir_named_include_candidates(&argv("g-ir-scanner --include=Gio-2.0")).is_empty());
+        // A token that merely MENTIONS the scanner is not the scanner.
+        assert!(gir_named_include_candidates(&argv(
+            "tool --log=/b/g-ir-scanner.log --add-include-path /b/gir --include=Gio-2.0"
+        ))
+        .is_empty());
     }
 
     /// gnome-desktop's scanner edge for GnomeBG, as meson spells it, plus a
@@ -32511,8 +32519,15 @@ fn meson_exe_wrapped(cmdline: &str) -> Option<(&str, Option<&str>)> {
 /// see `meson`, and no header a source includes is carried: task `r1y3wwf7`
 /// (gir/GIRepository-2.0.gir) died `giversionmacros.h: No such file or
 /// directory`, included `<...>` from `girepository/gitypes.h` through the
-/// pickled `-I.../girepository`.
-fn meson_pickled_scanner_argv(cmdline: &str, build_dir: &Path) -> Option<Vec<String>> {
+/// pickled `-I.../girepository`. A pickle that does not read is reported
+/// on stderr only where `report` is set: each scanner edge reads its pickle
+/// at the include-map record and again when its task is built, and says so
+/// once.
+fn meson_pickled_scanner_argv(
+    cmdline: &str,
+    build_dir: &Path,
+    report: bool,
+) -> Option<Vec<String>> {
     let ("g-ir-scanner", Some(dat)) = meson_exe_wrapped(cmdline)? else {
         return None;
     };
@@ -32520,7 +32535,7 @@ fn meson_pickled_scanner_argv(cmdline: &str, build_dir: &Path) -> Option<Vec<Str
     let argv = std::fs::read(&path)
         .ok()
         .and_then(|bytes| meson_pickle_cmd_args(&bytes));
-    if argv.is_none() {
+    if argv.is_none() && report {
         eprintln!(
             "nix-ninja: meson pickle {} not read; the g-ir-scanner sources and \
              headers it names are not carried",
@@ -32538,7 +32553,8 @@ fn meson_pickled_scanner_argv(cmdline: &str, build_dir: &Path) -> Option<Vec<Str
 /// datadir: its `gir-utility` test target declares only its library and the
 /// typelibs, never `gdump`, and task `7mkqmvhy` died `Couldn't find
 /// '<$dev>/share/gobject-introspection-1.0/gdump.c'`. Real ninja finds the
-/// file on disk by ordering. Carried only where the graph produces it.
+/// file on disk by ordering. The caller carries the path only where the
+/// graph produces it.
 fn in_tree_scanner_gdump(args: &[String], build_dir: &Path) -> Option<PathBuf> {
     let program = args
         .iter()
@@ -37450,7 +37466,7 @@ mod meson_pickle_tests {
         .unwrap();
         let cmdline = format!("/s/meson --internal exe --unpickle {}", dat.display());
 
-        let argv = meson_pickled_scanner_argv(&cmdline, &build).unwrap();
+        let argv = meson_pickled_scanner_argv(&cmdline, &build, false).unwrap();
         let sources = gir_positional_sources_invocation(&argv).unwrap();
         assert_eq!(sources, ["../girepository/gitypes.h"]);
         let got = gir_header_closure(
@@ -37467,7 +37483,7 @@ mod meson_pickle_tests {
             .replace("g-ir-scanner", "glib-mkenums");
         fs::copy(&dat, &other_dat).unwrap();
         let other = cmdline.replace("g-ir-scanner", "glib-mkenums");
-        let other_argv = meson_pickled_scanner_argv(&other, &build);
+        let other_argv = meson_pickled_scanner_argv(&other, &build, false);
         let _ = fs::remove_dir_all(&d);
         assert_eq!(got, vec![macros.to_string_lossy().into_owned()], "{got:?}");
         assert!(bare.is_empty(), "{bare:?}");
