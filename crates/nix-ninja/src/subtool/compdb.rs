@@ -91,10 +91,16 @@ pub fn entries(graph: &Graph, build_dir: &Path, expand_rspfile: bool) -> Vec<Ent
 /// ninja's `EvaluateCommandWithRspfile` (src/ninja.cc): the FIRST occurrence
 /// of the rspfile path is replaced, together with the prefix naming it, by
 /// the content with each newline turned into a space. The prefixes are `@`,
-/// `-f ` and `--option-file=`, tried in that order; as in ninja, the two
-/// word prefixes count only where their FIRST occurrence in the command sits
-/// directly before the path. Any other command is returned as is, because a
-/// path named any other way is the file itself, not its expansion.
+/// `-f ` and `--option-file=`, tried in that order. `@` counts wherever it is
+/// the byte before the path; the two word prefixes count only where their
+/// FIRST occurrence in the command sits directly before the path. Any other
+/// command is returned as is, because a path named any other way is the file
+/// itself, not its expansion.
+///
+/// One deliberate divergence: with the path at byte 2 and no `-f ` anywhere,
+/// ninja's unsigned `index - 3` wraps to `npos`, equals `find`'s miss, and
+/// ninja dies in `std::string::replace` (`std::out_of_range`). Here
+/// `checked_sub` refuses the prefix and the command is returned as is.
 fn with_rspfile_expanded(cmdline: &str, rsp: &RspFile) -> String {
     let path = rsp.path.to_string_lossy();
     let Some(i) = cmdline.find(path.as_ref()).filter(|&i| i > 0) else {
@@ -319,5 +325,27 @@ build r.o: cc_rsp r.c
             content: "é".into(),
         };
         assert_eq!(with_rspfile_expanded("ç @ø/o.rsp ü", &wide), "ç é ü");
+    }
+
+    /// The rest of the rule's shape: an earlier `--option-file=` disarms the
+    /// one before the path, a prefix AFTER the path names nothing, word
+    /// prefixes join newlines like `@`, and the one input where ninja itself
+    /// crashes (path at byte 2, no prefix) is left alone.
+    #[test]
+    fn word_prefix_edges_and_the_underflow_divergence() {
+        let rsp = RspFile {
+            path: PathBuf::from("o.rsp"),
+            content: "a\nb".into(),
+        };
+        assert_eq!(
+            with_rspfile_expanded("t --option-file=q --option-file=o.rsp", &rsp),
+            "t --option-file=q --option-file=o.rsp"
+        );
+        assert_eq!(
+            with_rspfile_expanded("t x o.rsp -f y", &rsp),
+            "t x o.rsp -f y"
+        );
+        assert_eq!(with_rspfile_expanded("t -f o.rsp", &rsp), "t a b");
+        assert_eq!(with_rspfile_expanded("x o.rsp", &rsp), "x o.rsp");
     }
 }
