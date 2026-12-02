@@ -3844,7 +3844,11 @@ impl Runner {
             let flatc = flatc_invocation(&args);
             let licenses = licenses_invocation(&args);
             let licenses_args = args.clone();
-            let gir_filelists = gir_filelist_invocation(&args);
+            // A SCANNER MESON PICKLED names nothing on the command line; the
+            // gir readers below read the pickle's argv instead.
+            let gir_pickled = meson_pickled_scanner_argv(cmdline, &self.config.build_dir);
+            let scanner_args = gir_pickled.as_deref().unwrap_or(&args);
+            let gir_filelists = gir_filelist_invocation(scanner_args);
             // A `g-ir-scanner` RUN NAMES ITS SOURCES POSITIONALLY when the edge
             // carries no `--filelist`: meson emits them as bare names after the
             // program (`g-ir-scanner app-indicator.c app-indicator.h
@@ -3852,7 +3856,7 @@ impl Runner {
             // of them. The scanner resolves each against the process CWD, so a
             // file that is absent there is fatal. Same undeclared-read family
             // as the `--filelist` arm and the glib-mkenums reader.
-            let gir_positional = gir_positional_sources_invocation(&args);
+            let gir_positional = gir_positional_sources_invocation(scanner_args);
             let protoc = protoc_invocation(&args);
             // Import roots the protoc reader resolves through; never carried
             // whole by the directory arm below.
@@ -4665,7 +4669,12 @@ impl Runner {
                         }
                     })
                     .collect();
-                if let Some(orig) = &build.cmdline {
+                // The scanner's own `-I`s: the pickle's, where meson pickled it.
+                let scan_cmd = match &gir_pickled {
+                    Some(argv) => Some(shell_words::join(argv)),
+                    None => build.cmdline.clone(),
+                };
+                if let Some(orig) = &scan_cmd {
                     // Every file an already resolved edge produces, by
                     // absolute path. One the walk reaches is carried as
                     // that edge's output; it is not on disk to upload.
@@ -32216,7 +32225,10 @@ fn generator_execs_cc_unnamed(cmdline: &str) -> bool {
     // introspection 1.86.0's own girs are `meson --internal exe --unpickle
     // .../meson_exe_g-ir-scanner_<sha1>.dat` (task `1mv901l3`, died `command
     // 'gcc' failed` with no compiler among its PATH entries).
-    let Some(program) = meson_exe_wrapped(cmdline).or_else(|| command_program(cmdline)) else {
+    let Some(program) = meson_exe_wrapped(cmdline)
+        .map(|(program, _)| program)
+        .or_else(|| command_program(cmdline))
+    else {
         return false;
     };
     let base = program.rsplit('/').next().unwrap_or(program);
@@ -32226,15 +32238,17 @@ fn generator_execs_cc_unnamed(cmdline: &str) -> bool {
 /// The program `meson --internal exe` runs: the word after `--`, or for a
 /// pickled command the basename meson writes into the pickle's file name,
 /// `meson_exe_<basename>_<sha1 hex>.dat` (mesonbuild `as_meson_exe_cmdline`).
-/// None for any other command. Only `generator_execs_cc_unnamed` reads it:
-/// every other program-keyed predicate still sees `meson`, and widening
-/// `command_argv` instead moves the emission of every captured meson
-/// generator, which is a priced change of its own.
+/// The second value is the pickle's path, for a pickled command. None for
+/// any other command. Only `generator_execs_cc_unnamed` and
+/// `meson_pickled_scanner_argv` read it: every other program-keyed predicate
+/// still sees `meson`, and widening `command_argv` instead moves the
+/// emission of every captured meson generator, which is a priced change of
+/// its own.
 ///
 /// ponytail: the program must be named `meson`; a meson run as `python3 -m
 /// mesonbuild.mesonmain` is not recognised and falls back to
 /// `command_program`. Widen on a failing task whose command starts that way.
-fn meson_exe_wrapped(cmdline: &str) -> Option<&str> {
+fn meson_exe_wrapped(cmdline: &str) -> Option<(&str, Option<&str>)> {
     let mut argv = command_argv(cmdline)?;
     let program = argv.next()?.trim_matches(|c| c == '"' || c == '\'');
     if program.rsplit('/').next()? != "meson"
@@ -32245,19 +32259,166 @@ fn meson_exe_wrapped(cmdline: &str) -> Option<&str> {
     }
     while let Some(t) = argv.next() {
         if t == "--" {
-            return argv.next();
+            return argv.next().map(|program| (program, None));
         }
         if t == "--unpickle" {
-            let name = argv.next()?.rsplit('/').next()?;
+            let path = argv.next()?;
+            let name = path.rsplit('/').next()?;
             let (base, digest) = name
                 .strip_prefix("meson_exe_")?
                 .strip_suffix(".dat")?
                 .rsplit_once('_')?;
             let sha1 = digest.len() == 40 && digest.bytes().all(|b| b.is_ascii_hexdigit());
-            return (sha1 && !base.is_empty()).then_some(base);
+            return (sha1 && !base.is_empty()).then_some((base, Some(path)));
         }
     }
     None
+}
+
+/// The argv of a `g-ir-scanner` run that meson PICKLED, read from the
+/// pickle; None for any other command. gobject-introspection 1.86.0 builds
+/// its own girs as `meson --internal exe --unpickle
+/// .../meson_exe_g-ir-scanner_<sha1>.dat`, so the scanner's sources and its
+/// `--cflags-begin -I...` exist only inside the `.dat`, the gir readers
+/// see `meson`, and no header a source includes is carried: task `r1y3wwf7`
+/// (gir/GIRepository-2.0.gir) died `giversionmacros.h: No such file or
+/// directory`, included `<...>` from `girepository/gitypes.h` through the
+/// pickled `-I.../girepository`.
+fn meson_pickled_scanner_argv(cmdline: &str, build_dir: &Path) -> Option<Vec<String>> {
+    let ("g-ir-scanner", Some(dat)) = meson_exe_wrapped(cmdline)? else {
+        return None;
+    };
+    let path = build_dir.join(dat);
+    let argv = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| meson_pickle_cmd_args(&bytes));
+    if argv.is_none() {
+        eprintln!(
+            "nix-ninja: meson pickle {} not read; the g-ir-scanner sources and \
+             headers it names are not carried",
+            path.display()
+        );
+    }
+    argv
+}
+
+/// The `cmd_args` list of a meson `ExecutableSerialisation` pickle, read by
+/// walking its opcodes, never by running it. Meson writes the object with
+/// `pickle.dump` at protocol 4 and `cmd_args` is its first field, so the walk
+/// knows only the opcodes that build an object header and a list of strings,
+/// stops at the first other opcode, and returns the list only if no batch of
+/// it was still open there.
+///
+/// ponytail: a subset interpreter; a pickle reaching `cmd_args` through any
+/// other opcode reads None, and `meson_pickled_scanner_argv` says so. Widen
+/// on a failing task whose pickle does.
+fn meson_pickle_cmd_args(b: &[u8]) -> Option<Vec<String>> {
+    #[derive(Clone)]
+    enum V {
+        Str(String),
+        List(Vec<String>),
+        Mark,
+        Other,
+    }
+    let le = |at: usize, width: usize| -> Option<usize> {
+        let bytes = b.get(at..at.checked_add(width)?)?;
+        let n = bytes
+            .iter()
+            .rev()
+            .fold(0u64, |n, &byte| (n << 8) | u64::from(byte));
+        usize::try_from(n).ok()
+    };
+    let mut stack: Vec<V> = Vec::new();
+    let mut memo: HashMap<usize, V> = HashMap::new();
+    let mut i = 0;
+    while let Some(&op) = b.get(i) {
+        i += 1;
+        match op {
+            // PROTO, FRAME: a version byte, a frame length.
+            0x80 => i += 1,
+            0x95 => i += 8,
+            // SHORT_BINUNICODE, BINUNICODE, BINUNICODE8.
+            0x8c | b'X' | 0x8d => {
+                let width = match op {
+                    0x8c => 1,
+                    b'X' => 4,
+                    _ => 8,
+                };
+                let n = le(i, width)?;
+                i += width;
+                let s = std::str::from_utf8(b.get(i..i.checked_add(n)?)?).ok()?;
+                i += n;
+                stack.push(V::Str(s.to_string()));
+            }
+            // MEMOIZE, BINPUT, LONG_BINPUT.
+            0x94 => {
+                memo.insert(memo.len(), stack.last()?.clone());
+            }
+            b'q' | b'r' => {
+                let width = if op == b'q' { 1 } else { 4 };
+                let k = le(i, width)?;
+                i += width;
+                memo.insert(k, stack.last()?.clone());
+            }
+            // BINGET, LONG_BINGET.
+            b'h' | b'j' => {
+                let width = if op == b'h' { 1 } else { 4 };
+                let k = le(i, width)?;
+                i += width;
+                stack.push(memo.get(&k)?.clone());
+            }
+            b'(' => stack.push(V::Mark),
+            b']' => stack.push(V::List(Vec::new())),
+            // EMPTY_TUPLE, EMPTY_DICT, NONE.
+            b')' | b'}' | b'N' => stack.push(V::Other),
+            // STACK_GLOBAL, NEWOBJ: two operands, one object.
+            0x93 | 0x81 => {
+                stack.pop()?;
+                stack.pop()?;
+                stack.push(V::Other);
+            }
+            // APPEND, APPENDS: only strings onto a list; anything else is
+            // past `cmd_args` and ends the walk with the stack as it was.
+            b'a' | b'e' => {
+                let from = if op == b'a' {
+                    stack.len().checked_sub(1)?
+                } else {
+                    stack.iter().rposition(|v| matches!(v, V::Mark))? + 1
+                };
+                let target = if op == b'a' { from } else { from - 1 };
+                let onto_list = target
+                    .checked_sub(1)
+                    .is_some_and(|t| matches!(stack[t], V::List(_)));
+                if !onto_list || !stack[from..].iter().all(|v| matches!(v, V::Str(_))) {
+                    break;
+                }
+                let items: Vec<String> = stack
+                    .split_off(from)
+                    .into_iter()
+                    .filter_map(|v| match v {
+                        V::Str(s) => Some(s),
+                        _ => None,
+                    })
+                    .collect();
+                if op == b'e' {
+                    stack.pop();
+                }
+                let Some(V::List(list)) = stack.last_mut() else {
+                    return None;
+                };
+                list.extend(items);
+            }
+            _ => break,
+        }
+    }
+    // The key, its list, and no batch of the list still open after it.
+    let at = stack
+        .iter()
+        .position(|v| matches!(v, V::Str(s) if s == "cmd_args"))?;
+    match (stack.get(at + 1), stack.get(at + 2)) {
+        (Some(V::List(list)), next) if !matches!(next, Some(V::Mark)) => Some(list.clone()),
+        _ => None,
+    }
 }
 
 /// True when the command names a toolchain program WITHOUT an absolute path,
@@ -36785,6 +36946,161 @@ mod gir_header_closure_tests {
             "{got:?}"
         );
         assert!(bare.is_empty(), "{bare:?}");
+    }
+}
+
+#[cfg(test)]
+mod meson_pickle_tests {
+    use super::*;
+
+    /// A meson `ExecutableSerialisation` pickle in the opcode sequence of
+    /// task `r1y3wwf7`'s `.dat` (protocol 4, read with `pickletools`): the
+    /// object header, `cmd_args` as one APPENDS batch, then `env`, whose
+    /// tuples (`t`) end the walk. `body` is the batch's items, as opcodes.
+    fn pickle(body: &[u8]) -> Vec<u8> {
+        pickle_keyed("cmd_args", body, true)
+    }
+
+    fn pickle_keyed(key: &str, body: &[u8], close: bool) -> Vec<u8> {
+        let mut b = vec![0x80, 4, 0x95, 0, 0, 0, 0, 0, 0, 0, 0];
+        for s in ["mesonbuild.utils.core", "ExecutableSerialisation"] {
+            b.extend(string(s));
+        }
+        b.extend([0x93, 0x94, b')', 0x81, 0x94, b'}', 0x94, b'(']);
+        b.extend(string(key));
+        b.extend([b']', 0x94, b'(']);
+        b.extend(body);
+        if close {
+            b.push(b'e');
+        }
+        b.extend(string("env"));
+        b.extend([b'h', 0]);
+        b.extend(string("EnvironmentVariables"));
+        b.extend([0x93, 0x94, b')', 0x81, 0x94, b'}', 0x94, b'(']);
+        b.extend(string("envvars"));
+        b.extend([b']', 0x94, b'(', b'(']);
+        b.extend(string("PKG_CONFIG_PATH"));
+        b.extend(*b"Ntb.");
+        b
+    }
+
+    fn string(s: &str) -> Vec<u8> {
+        let mut b = vec![0x8c, u8::try_from(s.len()).unwrap()];
+        b.extend(s.as_bytes());
+        b.push(0x94);
+        b
+    }
+
+    fn args(items: &[&str]) -> Vec<u8> {
+        items.iter().flat_map(|s| string(s)).collect()
+    }
+
+    #[test]
+    fn the_scanner_argv_is_read_from_the_pickle() {
+        // Memo 0-6 are the header, `cmd_args` and its list, so the first
+        // argument is memo 7 and BINGET 7 repeats it, as a pickle does for
+        // one string object named twice.
+        let mut body = args(&["/b/tools/g-ir-scanner", "--cflags-begin"]);
+        body.extend([b'h', 7]);
+        let got = meson_pickle_cmd_args(&pickle(&body));
+        assert_eq!(
+            got.as_deref(),
+            Some(
+                &[
+                    "/b/tools/g-ir-scanner",
+                    "--cflags-begin",
+                    "/b/tools/g-ir-scanner"
+                ]
+                .map(String::from)[..]
+            ),
+            "{got:?}"
+        );
+    }
+
+    /// NEGATIVE CONTROLS: a batch still open where the walk stopped, a list
+    /// holding a non-string, and a pickle with no `cmd_args` read nothing
+    /// rather than a partial or foreign list.
+    #[test]
+    fn an_unfinished_or_foreign_list_reads_nothing() {
+        let ab = args(&["a", "b"]);
+        assert!(meson_pickle_cmd_args(&pickle(&ab)).is_some());
+        assert_eq!(
+            meson_pickle_cmd_args(&pickle_keyed("cmd_args", &ab, false)),
+            None
+        );
+        let mut body = args(&["a"]);
+        body.push(b'N');
+        assert_eq!(meson_pickle_cmd_args(&pickle(&body)), None);
+        assert_eq!(
+            meson_pickle_cmd_args(&pickle_keyed("cmd_argz", &ab, true)),
+            None
+        );
+    }
+
+    /// The failing shape end to end, on a tree of its own: the pickled
+    /// scanner is handed `../girepository/gitypes.h`, which includes
+    /// `<giversionmacros.h>` through the pickle's
+    /// `-I<src>/gir/../girepository`. Read from the pickle, the walk reaches
+    /// the header; read from meson's own command line (the CONTROL, what the
+    /// driver did before), it reaches nothing.
+    #[test]
+    fn a_pickled_scanner_carries_what_its_sources_include() {
+        let d = std::env::temp_dir().join(format!("nn-gir-pickle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let src = d.join("gi");
+        let build = src.join("build");
+        fs::create_dir_all(src.join("girepository")).unwrap();
+        fs::create_dir_all(src.join("gir")).unwrap();
+        fs::create_dir_all(build.join("meson-private")).unwrap();
+        let types = src.join("girepository/gitypes.h");
+        fs::write(&types, "#include <glib.h>\n#include <giversionmacros.h>\n").unwrap();
+        let macros = src.join("girepository/giversionmacros.h");
+        fs::write(&macros, "#define GI_AVAILABLE_IN_ALL\n").unwrap();
+        let inc = format!("-I{}/gir/../girepository", src.display());
+        let dat = build.join(format!(
+            "meson-private/meson_exe_g-ir-scanner_{}.dat",
+            "a".repeat(40)
+        ));
+        fs::write(
+            &dat,
+            pickle(&args(&[
+                "/b/tools/g-ir-scanner",
+                "--output=gir/GIRepository-2.0.gir",
+                "--cflags-begin",
+                &inc,
+                "--cflags-end",
+                "../girepository/gitypes.h",
+            ])),
+        )
+        .unwrap();
+        let cmdline = format!("/s/meson --internal exe --unpickle {}", dat.display());
+
+        let argv = meson_pickled_scanner_argv(&cmdline, &build).unwrap();
+        let sources = gir_positional_sources_invocation(&argv).unwrap();
+        assert_eq!(sources, ["../girepository/gitypes.h"]);
+        let got = gir_header_closure(
+            &shell_words::join(&argv),
+            &build,
+            std::slice::from_ref(&types),
+            None,
+        );
+        let bare = gir_header_closure(&cmdline, &build, std::slice::from_ref(&types), None);
+        // Another program meson pickled is not the scanner, though its
+        // pickle reads: the same bytes under that program's name.
+        let other_dat = dat
+            .to_string_lossy()
+            .replace("g-ir-scanner", "glib-mkenums");
+        fs::copy(&dat, &other_dat).unwrap();
+        let other = cmdline.replace("g-ir-scanner", "glib-mkenums");
+        let other_argv = meson_pickled_scanner_argv(&other, &build);
+        let _ = fs::remove_dir_all(&d);
+        assert_eq!(got, vec![macros.to_string_lossy().into_owned()], "{got:?}");
+        assert!(bare.is_empty(), "{bare:?}");
+        assert_eq!(
+            gir_positional_sources_invocation(&shell_words::split(&cmdline).unwrap()),
+            None
+        );
+        assert_eq!(other_argv, None);
     }
 }
 
