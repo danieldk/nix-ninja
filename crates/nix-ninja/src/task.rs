@@ -26436,6 +26436,44 @@ mod task_needs_cc_tests {
     /// fixture cannot drift from what failed. Note the two properties that
     /// made every earlier arm silent: the program is named by ABSOLUTE store
     /// path, and the output is a `.gir`.
+    /// THE SCANNER BEHIND MESON'S EXE WRAPPER. gobject-introspection 1.86.0
+    /// builds its own girs with the in-tree scanner, and meson wraps the
+    /// command to set its environment, so the program is `meson` and the
+    /// scanner survives only in the pickle's name. Measured on B 2026-12-01:
+    /// task `1mv901l3` (gir/GLib-2.0.gir) died `command 'gcc' failed: No such
+    /// file or directory` with no compiler on its PATH. ARGV VERBATIM from
+    /// that task's derivation.
+    #[test]
+    fn a_meson_wrapped_scanner_needs_the_compiler() {
+        let wrapped = "/nix/store/3xagjayn5grnk743ijysnmrm6rlva4wc-meson-1.10.2/bin/meson --internal exe \
+             --unpickle /build/gobject-introspection-1.86.0/build/meson-private/meson_exe_g-ir-scanner_a934cc248ce7bfbed6bc36898f09fdd1ad8bbbb3.dat";
+        assert!(task_needs_cc(
+            None,
+            wrapped,
+            ["gir/GLib-2.0.gir"].into_iter()
+        ));
+        assert!(cc_lookup_is_implied(
+            wrapped,
+            ["gir/GLib-2.0.gir"].into_iter()
+        ));
+        assert!(super::generator_execs_cc_unnamed(
+            "meson --internal exe --capture x.gir -- /build/b/tools/g-ir-scanner --output x.gir"
+        ));
+        // NEGATIVE CONTROLS: another wrapped program, a pickle name that is
+        // not meson's shape, and meson itself unwrapped carry nothing.
+        let other = wrapped.replace("g-ir-scanner", "glib-mkenums");
+        assert!(!task_needs_cc(None, &other, ["x.h"].into_iter()));
+        assert!(!super::generator_execs_cc_unnamed(
+            "meson --internal exe --unpickle /b/meson_exe_g-ir-scanner_notadigest.dat"
+        ));
+        assert!(!super::generator_execs_cc_unnamed(
+            "meson --internal regenerate g-ir-scanner"
+        ));
+        assert!(!super::generator_execs_cc_unnamed(
+            "meson --internal exe --capture g-ir-scanner -- cat x"
+        ));
+    }
+
     #[test]
     fn a_scanner_writing_a_gir_execs_the_compiler_and_needs_it() {
         let gir = "cd /build/source/src && /nix/store/grr3rr630dr0ksl2d92dzcwc7p77vb4b-gobject-introspection-1.86.0-dev/bin/g-ir-scanner \
@@ -32165,11 +32203,48 @@ pub fn script_bare_programs(cmdline: &str) -> Vec<String> {
 /// guessed from a family resemblance.
 fn generator_execs_cc_unnamed(cmdline: &str) -> bool {
     const GENERATORS: [&str; 1] = ["g-ir-scanner"];
-    let Some(program) = command_program(cmdline) else {
+    // A COMMAND MESON WRAPPED RUNS `meson`, NOT THE SCANNER: gobject-
+    // introspection 1.86.0's own girs are `meson --internal exe --unpickle
+    // .../meson_exe_g-ir-scanner_<sha1>.dat` (task `1mv901l3`, died `command
+    // 'gcc' failed` with no compiler among its PATH entries).
+    let Some(program) = meson_exe_wrapped(cmdline).or_else(|| command_program(cmdline)) else {
         return false;
     };
     let base = program.rsplit('/').next().unwrap_or(program);
     GENERATORS.contains(&base)
+}
+
+/// The program `meson --internal exe` runs: the word after `--`, or for a
+/// pickled command the basename meson writes into the pickle's file name,
+/// `meson_exe_<basename>_<sha1 hex>.dat` (mesonbuild `as_meson_exe_cmdline`).
+/// None for any other command. Only `generator_execs_cc_unnamed` reads it:
+/// every other program-keyed predicate still sees `meson`, and widening
+/// `command_argv` instead moves the emission of every captured meson
+/// generator, which is a priced change of its own.
+fn meson_exe_wrapped(cmdline: &str) -> Option<&str> {
+    let mut argv = command_argv(cmdline)?;
+    let program = argv.next()?.trim_matches(|c| c == '"' || c == '\'');
+    if program.rsplit('/').next()? != "meson"
+        || argv.next()? != "--internal"
+        || argv.next()? != "exe"
+    {
+        return None;
+    }
+    while let Some(t) = argv.next() {
+        if t == "--" {
+            return argv.next();
+        }
+        if t == "--unpickle" {
+            let name = argv.next()?.rsplit('/').next()?;
+            let (base, digest) = name
+                .strip_prefix("meson_exe_")?
+                .strip_suffix(".dat")?
+                .rsplit_once('_')?;
+            let sha1 = digest.len() == 40 && digest.bytes().all(|b| b.is_ascii_hexdigit());
+            return (sha1 && !base.is_empty()).then_some(base);
+        }
+    }
+    None
 }
 
 /// True when the command names a toolchain program WITHOUT an absolute path,
