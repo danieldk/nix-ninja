@@ -57,7 +57,7 @@ And the supporting sections:
 ## Where this file comes from
 
 The project began when `pdtpartners/nix-ninja` stopped. Work continued here:
-the tree is more than 1000 commits past the last upstream commit of May 2026,
+the tree is more than 1100 commits past the last upstream commit of May 2026,
 and the milestone numbering above two is new. `docs/todo.md` records the state
 of the issues that came with the project; this file is what comes after them.
 
