@@ -1234,6 +1234,12 @@ mod watchdog_policy_tests {
     }
 }
 
+/// One driver's connection to the daemon: a `BoundedPool` of worker-protocol
+/// connections (deadline-only acquire) behind a synchronous API (`add_*`
+/// uploads, `build_paths`, `submit_output`), and the memos this process
+/// keeps over it: paths realised and failed, NAR upload stamps, uploaded
+/// ATerms. The counters `nix-ninja-stats` prints are process-global statics,
+/// not fields. Built by the `connect_*` constructors.
 pub struct BuilderRpcClient {
     /// Multi-thread so the pool's RAII drop tasks can complete asynchronously.
     runtime: Runtime,

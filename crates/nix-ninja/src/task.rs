@@ -7147,15 +7147,15 @@ pub fn persist_resolve_caches(rpc_client: &Arc<BuilderRpcClient>) -> Result<()> 
 /// reads it. An edge that RUNS a typelib consumer is a different question and
 /// is unasked.
 ///
-/// DEFER(a fourth non-NIX_ entry, and the upgrade path is NOT the one this
-/// note used to give): reading the values and forwarding what is entirely
-/// store paths admits PATH, which inside a build is exactly that, and the
-/// emitted PATH is gated on purpose (`command_names_toolchain`, `require_cc`,
-/// 27 store paths of compiler wrapper against 14 for everything else a task
-/// carries). A rule that hands every task the outer PATH silently retires
-/// that design. The trigger is therefore moved to a name whose value is NOT
-/// entirely store paths, which is the case the name form cannot express and
-/// the only one worth the risk.
+/// DEFER(a task needs a forwarded name whose value is NOT entirely store
+/// paths): that is the case the name form below cannot express, and the only
+/// one worth the risk. The upgrade is NOT reading the values and forwarding
+/// whatever is entirely store paths: that admits PATH, which inside a build
+/// is exactly that, and the emitted PATH is gated on purpose
+/// (`command_names_toolchain`, `require_cc`, 27 store paths of compiler
+/// wrapper against 14 for everything else a task carries). A rule that hands
+/// every task the outer PATH silently retires that design. (This trigger
+/// replaced "a fourth non-NIX_ entry", which `PKG_CONFIG_PATH` met.)
 fn forwarded_to_tasks(key: &str) -> bool {
     command_scoped(key).is_some() || forwarded_to_every_task(key)
 }
@@ -7530,6 +7530,15 @@ fn verbose_log_path(task: &Task) -> PathBuf {
 
 const VERBOSE_LOG_SUFFIX: &str = ".nn-verbose-log";
 
+/// The one place an edge becomes a task derivation, so the place the
+/// emission test is about: the inputs, the emitted `PATH`, `passAsFile` and
+/// the forwarded environment it writes are the derivation's key. It uploads
+/// the files it discovers (`new_opaque_file`) but does not add the
+/// derivation; `handle_derivation_result` does. A phony task is an error, a
+/// QRC deferral returns `Deferred` before any store write, and a refused
+/// command fails with a `refused command:` context and emits nothing. The
+/// runner's spawn site is the only caller; an edge an earlier pass recorded
+/// is reused there without coming here.
 fn build_task_derivation(
     tools: Tools,
     rpc_client: &Arc<BuilderRpcClient>,
@@ -32221,6 +32230,10 @@ fn generator_execs_cc_unnamed(cmdline: &str) -> bool {
 /// every other program-keyed predicate still sees `meson`, and widening
 /// `command_argv` instead moves the emission of every captured meson
 /// generator, which is a priced change of its own.
+///
+/// ponytail: the program must be named `meson`; a meson run as `python3 -m
+/// mesonbuild.mesonmain` is not recognised and falls back to
+/// `command_program`. Widen on a failing task whose command starts that way.
 fn meson_exe_wrapped(cmdline: &str) -> Option<&str> {
     let mut argv = command_argv(cmdline)?;
     let program = argv.next()?.trim_matches(|c| c == '"' || c == '\'');
