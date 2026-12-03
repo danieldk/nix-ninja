@@ -3982,6 +3982,7 @@ impl Runner {
                 }
             }
             let schema_tool = cmdline.contains("json_schema_compiler/compiler.py");
+            let transform_operands = transform_depfile_dir_operands(&args);
             let argc = args.len();
             for (arg_i, arg) in args.into_iter().enumerate() {
                 // The schema-dir rule must sit ABOVE the node dispatch: the
@@ -4317,11 +4318,17 @@ impl Runner {
                         // only for dirs that climb out of the build dir -
                         // in-build-dir args (`gen`, output dirs) are the
                         // task's own output space, not inputs.
-                        for input in upload_referenced_dir(
+                        let carried = match upload_referenced_dir(
                             &self.rpc_client,
                             &self.config.build_dir,
                             &self.config.build_dir.join(rebase_post_cd(&cd_dir, &arg)),
-                        )? {
+                        ) {
+                            Err(e) if transform_operand_refused(&transform_operands, arg_i, &e) => {
+                                Vec::new()
+                            }
+                            r => r?,
+                        };
+                        for input in carried {
                             self.add_derived_file(files, input.clone());
                             input_set.insert(input.build_path.clone(), input);
                         }
@@ -22615,6 +22622,56 @@ fn syncqt_passes_over(flag: &str, dir: &Path, cap: usize) -> bool {
     SYNCQT_OUTPUT_DIR_FLAGS.contains(&flag) && dir_exceeds_files(dir, cap)
 }
 
+/// The argv indices of the four directory operands of `cmake -E
+/// cmake_transform_depfile <generator> <format> <top-src> <cur-src>
+/// <top-bin> <cur-bin> <in> <out>`, which CMake emits after every DEPFILE
+/// custom command under Ninja. CMake only respells the depfile's paths
+/// against them and never reads them: run with non-existent source dirs, the
+/// transform exits 0 and writes the same depfile.
+fn transform_depfile_dir_operands(args: &[String]) -> Vec<usize> {
+    args.windows(2)
+        .enumerate()
+        .filter(|(_, w)| w[0] == "-E" && w[1] == "cmake_transform_depfile")
+        .flat_map(|(i, _)| i + 4..i + 8)
+        .collect()
+}
+
+/// Whether a directory argument's failed upload is passed over rather than
+/// aborting the edge: the argument is a `cmake_transform_depfile` directory
+/// operand AND the upload refused it as a data directory over
+/// `DATA_DIR_CAP` (`DataDirRefused`). A top source dir beside the build dir
+/// rather than above it (LLVM inside rustc, `src/llvm-project/llvm` next to
+/// `build/<triple>/llvm/build`) has a named component after its climb, so
+/// the pure-climb root guard in the argv loop does not catch it, and every
+/// DEPFILE edge was refused. Decided on the upload's own answer, never a
+/// prediction of it: every edge whose upload succeeds emits what it did.
+fn transform_operand_refused(operands: &[usize], arg_i: usize, e: &anyhow::Error) -> bool {
+    operands.contains(&arg_i) && e.downcast_ref::<DataDirRefused>().is_some()
+}
+
+/// `upload_referenced_dir`'s refusal of a data directory over its cap, typed
+/// so a caller can tell it from every other upload failure.
+#[derive(Debug)]
+struct DataDirRefused {
+    dir: PathBuf,
+}
+
+impl std::fmt::Display for DataDirRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "dir arg {} holds more than {} files and contains no importable python \
+             package, so it is neither a sys.path root nor a data directory this \
+             driver will carry; declare the files this edge needs as inputs, or \
+             raise DATA_DIR_CAP deliberately",
+            self.dir.display(),
+            DATA_DIR_CAP
+        )
+    }
+}
+
+impl std::error::Error for DataDirRefused {}
+
 /// Whether DIR holds more than CAP files, counted without uploading and
 /// memoized per process. Asked where a directory too large to carry is
 /// passed over rather than refused: a `sys.path` root (Chromium's source
@@ -23620,6 +23677,71 @@ mod closure_step_tests {
         assert!(super::syncqt_passes_over("-binaryDir", &d, 2));
         assert!(!super::syncqt_passes_over("-binaryDir", &d, 3));
         assert!(!super::syncqt_passes_over("-sourceDir", &d, 2));
+    }
+
+    /// The OMP.inc edge of the LLVM rustc bootstraps (rustc 1.99.1, i686),
+    /// as build.ninja spells it: tablegen, then CMake's depfile transform.
+    #[test]
+    fn a_depfile_transform_source_root_too_large_to_carry_is_passed_over() {
+        let cmd = "cd /b/llvm/build/include/llvm/Frontend/OpenMP && \
+                   /b/llvm/build/bin/llvm-min-tblgen --gen-directive-impl \
+                   -I/s/llvm/include /s/llvm/include/llvm/Frontend/OpenMP/OMP.td \
+                   --write-if-changed -o OMP.inc -d OMP.inc.d && \
+                   /store/cmake/bin/cmake -E cmake_transform_depfile Ninja gccdepfile \
+                   /s/llvm /s/llvm/include/llvm/Frontend/OpenMP /b/llvm/build \
+                   /b/llvm/build/include/llvm/Frontend/OpenMP \
+                   /b/llvm/build/include/llvm/Frontend/OpenMP/OMP.inc.d \
+                   /b/llvm/build/CMakeFiles/d/65eb.d";
+        let args = shell_words::split(cmd).unwrap();
+        let ops = super::transform_depfile_dir_operands(&args);
+        let named: Vec<&str> = ops.iter().map(|&i| args[i].as_str()).collect();
+        assert_eq!(
+            named,
+            [
+                "/s/llvm",
+                "/s/llvm/include/llvm/Frontend/OpenMP",
+                "/b/llvm/build",
+                "/b/llvm/build/include/llvm/Frontend/OpenMP"
+            ],
+            "the four directory operands, not the generator, format or depfiles"
+        );
+        let root = args.iter().position(|a| a == "/s/llvm").unwrap();
+        let depfile_in = ops[3] + 1;
+
+        let refused = || -> anyhow::Error {
+            super::DataDirRefused {
+                dir: "/s/llvm".into(),
+            }
+            .into()
+        };
+        assert_eq!(
+            refused().to_string(),
+            format!(
+                "dir arg /s/llvm holds more than {} files and contains no importable \
+                 python package, so it is neither a sys.path root nor a data directory \
+                 this driver will carry; declare the files this edge needs as inputs, \
+                 or raise DATA_DIR_CAP deliberately",
+                super::DATA_DIR_CAP
+            ),
+            "the refusal reads as it did before it was typed"
+        );
+        assert!(super::transform_operand_refused(&ops, root, &refused()));
+        assert!(
+            super::transform_operand_refused(&ops, root, &refused().context("uploading")),
+            "found through a context layer"
+        );
+        assert!(
+            !super::transform_operand_refused(&ops, depfile_in, &refused()),
+            "only an operand position"
+        );
+        assert!(
+            !super::transform_operand_refused(&ops, root, &anyhow::anyhow!("read_dir failed")),
+            "any other upload failure still aborts the edge"
+        );
+        assert!(super::transform_depfile_dir_operands(
+            &shell_words::split("cmake -E copy a b").unwrap()
+        )
+        .is_empty());
     }
 }
 
@@ -25734,15 +25856,10 @@ fn upload_referenced_dir_uncached(
                         );
                         Ok(files)
                     }
-                    None => Err(anyhow!(
-                        "dir arg {} holds more than {} files and contains no \
-                         importable python package, so it is neither a \
-                         sys.path root nor a data directory this driver will \
-                         carry; declare the files this edge needs as inputs, \
-                         or raise DATA_DIR_CAP deliberately",
-                        dir.display(),
-                        DATA_DIR_CAP
-                    )),
+                    None => Err(DataDirRefused {
+                        dir: dir.to_path_buf(),
+                    }
+                    .into()),
                 };
             }
             let mut out = Vec::new();
