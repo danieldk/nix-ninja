@@ -10,7 +10,6 @@ use harmonia_store_derivation::derived_path::{OutputName, SingleDerivedPath};
 use harmonia_store_path::StoreDir;
 use nix_builder_rpc_client::{aterm, BuilderRpcClient};
 use nix_ninja_task::derived_file::DerivedFile;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::{
     env,
@@ -601,7 +600,7 @@ pub fn run() -> Result<()> {
     )?);
     // Before any input is read: ninja's records are stamped with it.
     let start = crate::ninja_state::mark_start(&build_dir);
-    let (derived_files, all_outputs) = build(&cli, &build_dir, &rpc_client)?;
+    let (derived_files, all_outputs, depths) = build(&cli, &build_dir, &rpc_client)?;
     if cli.is_output_derivation {
         // One output derivation, by construction: $out is a single path, so
         // several targets have nowhere to go. Refuse rather than silently
@@ -615,6 +614,7 @@ pub fn run() -> Result<()> {
         };
         submit_outer_output(&cli.store_dir, derived_file, &rpc_client)?;
     } else {
+        local::realise_in_waves(&rpc_client, &cli.store_dir, &derived_files, &depths);
         let placed = local::symlink_derived_files(
             &rpc_client,
             &cli.store_dir,
@@ -842,11 +842,7 @@ fn submit_outer_output(
     Ok(())
 }
 
-fn build(
-    cli: &Cli,
-    build_dir: &Path,
-    rpc_client: &Arc<BuilderRpcClient>,
-) -> Result<(Vec<DerivedFile>, HashMap<PathBuf, DerivedFile>)> {
+fn build(cli: &Cli, build_dir: &Path, rpc_client: &Arc<BuilderRpcClient>) -> Result<build::Built> {
     let config = BuildConfig {
         build_dir: build_dir.to_path_buf(),
         store_dir: cli.store_dir.clone(),
@@ -923,7 +919,7 @@ fn subtool(
             let rpc_client = Arc::new(BuilderRpcClient::connect_from_env(Some(
                 resolved_connections(&cli, crate::task::available_gib()),
             ))?);
-            let (derived_files, _all_outputs) = build(&cli, build_dir, &rpc_client)?;
+            let (derived_files, _all_outputs, _depths) = build(&cli, build_dir, &rpc_client)?;
             // THE NAMED TARGET'S OWN FILE, OR A SINGLE DERIVATION, OR REFUSE.
             // A phony target resolves to files with other names, so a miss on
             // the name is not an error when everything it resolved to comes

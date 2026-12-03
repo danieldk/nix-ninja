@@ -38,6 +38,61 @@ pub fn build_derived_files(
     Ok(built_paths)
 }
 
+/// The task outputs of a placement set, grouped by graph depth, shallowest
+/// first. An output the depth map does not name goes in the last wave, which
+/// is where the batch realise would have built it anyway.
+pub fn placement_waves(
+    derived_files: &[DerivedFile],
+    depths: &HashMap<PathBuf, u32>,
+) -> Vec<Vec<SingleDerivedPath>> {
+    let mut by_depth: std::collections::BTreeMap<u32, Vec<SingleDerivedPath>> =
+        std::collections::BTreeMap::new();
+    for df in derived_files {
+        if matches!(df.derived_path, SingleDerivedPath::Built { .. }) {
+            let d = depths.get(&df.build_path).copied().unwrap_or(u32::MAX);
+            by_depth.entry(d).or_default().push(df.derived_path.clone());
+        }
+    }
+    by_depth.into_values().collect()
+}
+
+/// Realise a placement set in waves, shallowest first, so every request goes
+/// in over inputs an earlier wave already made valid: through a build's
+/// socket a request over an unbuilt closure holds about twice the daemon
+/// memory of the same request over a valid one (fan-in fixture, 2026-12-03),
+/// and stage 3's largest request stopped the round that way. The realised
+/// paths land in the client's memo, so the placement batch after this sends
+/// nothing for them. A failed wave ends the waves and leaves the failure to
+/// that batch, which reports it as before (a failed derivation is not built
+/// twice in one run).
+pub fn realise_in_waves(
+    rpc_client: &BuilderRpcClient,
+    store_dir: &StoreDir,
+    derived_files: &[DerivedFile],
+    depths: &HashMap<PathBuf, u32>,
+) {
+    let waves = placement_waves(derived_files, depths);
+    if waves.len() < 2 {
+        return;
+    }
+    let sizes: Vec<usize> = waves.iter().map(Vec::len).collect();
+    eprintln!(
+        "nix-ninja: placement in {} waves by graph depth, sizes {sizes:?}",
+        waves.len()
+    );
+    for (i, wave) in waves.iter().enumerate() {
+        if let Err(e) = rpc_client.build_paths(store_dir, wave, Patience::Escalating) {
+            eprintln!(
+                "nix-ninja: placement wave {} of {} failed ({e}); the placement \
+                 realise below reports it",
+                i + 1,
+                waves.len()
+            );
+            return;
+        }
+    }
+}
+
 fn opaque_twin(df: &DerivedFile, store_path: &harmonia_store_path::StorePath) -> DerivedFile {
     DerivedFile {
         derived_path: SingleDerivedPath::Opaque(store_path.clone()),
@@ -1557,5 +1612,83 @@ mod placed_mtime_tests {
         let f = std::fs::File::options().write(true).open(p).unwrap();
         f.set_times(std::fs::FileTimes::new().set_modified(t))
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod placement_wave_tests {
+    use super::placement_waves;
+    use harmonia_store_derivation::derived_path::SingleDerivedPath;
+    use harmonia_store_path::StorePath;
+    use nix_ninja_task::derived_file::DerivedFile;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    fn opaque(name: &str) -> SingleDerivedPath {
+        SingleDerivedPath::Opaque(
+            StorePath::from_base_path(&format!("00000000000000000000000000000000-{name}")).unwrap(),
+        )
+    }
+
+    fn built(name: &str) -> DerivedFile {
+        DerivedFile {
+            derived_path: SingleDerivedPath::Built {
+                drv_path: std::sync::Arc::new(opaque(&format!("{name}.drv"))),
+                output: "out".parse().unwrap(),
+            },
+            build_path: PathBuf::from(name),
+            rel_path: None,
+        }
+    }
+
+    /// Shallowest first; equal depths share a wave; an output the map does
+    /// not name goes last; an opaque (source) path is never realised.
+    #[test]
+    fn waves_run_shallowest_first() {
+        let files = vec![
+            built("lib.a"),
+            built("a.o"),
+            built("unknown"),
+            built("gen.h"),
+            built("b.o"),
+            DerivedFile {
+                derived_path: opaque("src.c"),
+                build_path: PathBuf::from("src.c"),
+                rel_path: None,
+            },
+        ];
+        let depths: HashMap<PathBuf, u32> = [
+            ("gen.h", 1),
+            ("b.o", 1),
+            ("a.o", 2),
+            ("lib.a", 3),
+            ("src.c", 0),
+        ]
+        .into_iter()
+        .map(|(p, d)| (PathBuf::from(p), d))
+        .collect();
+        let names: Vec<Vec<String>> = placement_waves(&files, &depths)
+            .iter()
+            .map(|w| {
+                w.iter()
+                    .map(|p| match p {
+                        SingleDerivedPath::Built { drv_path, .. } => match drv_path.as_ref() {
+                            SingleDerivedPath::Opaque(sp) => sp.name().to_string(),
+                            _ => unreachable!(),
+                        },
+                        _ => panic!("an opaque path was put in a wave"),
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                vec!["gen.h.drv".to_string(), "b.o.drv".to_string()],
+                vec!["a.o.drv".to_string()],
+                vec!["lib.a.drv".to_string()],
+                vec!["unknown.drv".to_string()],
+            ]
+        );
     }
 }

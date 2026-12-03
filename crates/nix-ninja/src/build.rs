@@ -86,12 +86,21 @@ fn host_nix_system() -> String {
     }
 }
 
+/// What a run hands the placement step: the requested outputs, every task
+/// output by build path, and every edge output's graph depth
+/// (`placement_depths`).
+pub type Built = (
+    Vec<DerivedFile>,
+    HashMap<PathBuf, DerivedFile>,
+    HashMap<PathBuf, u32>,
+);
+
 pub fn build(
     build_filename: &str,
     targets: Vec<String>,
     config: BuildConfig,
     rpc_client: &Arc<BuilderRpcClient>,
-) -> Result<(Vec<DerivedFile>, HashMap<PathBuf, DerivedFile>)> {
+) -> Result<Built> {
     let mut loader = load_file(build_filename)?;
     let targets = requested_targets(targets, &loader)?;
 
@@ -315,7 +324,60 @@ pub fn build(
         .values()
         .map(|df| (df.build_path.clone(), df.clone()))
         .collect();
-    Ok((outputs, all))
+    let depths = placement_depths(&loader.graph);
+    Ok((outputs, all, depths))
+}
+
+/// Every edge output's depth in the graph: 1 + the deepest producer among
+/// the edge's ordering and discovered inputs; a phony edge adds nothing. Placement
+/// realises shallowest first (`local::realise_in_waves`), so a request goes
+/// in over inputs that are already valid: a request over an UNBUILT
+/// closure peaks the daemon worker at about twice the valid one's memory
+/// (fan-in fixture, 2026-12-03: 5,654 against 2,631 MiB). A cycle member's
+/// back edge is ignored rather than followed.
+pub fn placement_depths(graph: &Graph) -> HashMap<PathBuf, u32> {
+    let mut memo: HashMap<BuildId, u32> = HashMap::new();
+    let mut on_path: HashSet<BuildId> = HashSet::new();
+    let producers = |id: BuildId| {
+        let d = &graph.builds[id].dependencies;
+        d.ordering_ins()
+            .iter()
+            .chain(d.discovered_ins())
+            .filter_map(|f| graph.file(*f).input)
+            .collect::<Vec<BuildId>>()
+    };
+    let mut out = HashMap::new();
+    for root in graph.builds.all_ids() {
+        let mut stack = vec![(root, false)];
+        while let Some((id, expanded)) = stack.pop() {
+            if memo.contains_key(&id) || (!expanded && on_path.contains(&id)) {
+                continue;
+            }
+            if !expanded {
+                on_path.insert(id);
+                stack.push((id, true));
+                for p in producers(id) {
+                    if !memo.contains_key(&p) && !on_path.contains(&p) {
+                        stack.push((p, false));
+                    }
+                }
+            } else {
+                on_path.remove(&id);
+                let below = producers(id)
+                    .iter()
+                    .filter_map(|p| memo.get(p))
+                    .max()
+                    .copied()
+                    .unwrap_or(0);
+                let own = u32::from(graph.builds[id].cmdline.is_some());
+                memo.insert(id, below + own);
+            }
+        }
+        for f in graph.builds[root].dependencies.outs() {
+            out.insert(graph.file(*f).path().to_path_buf(), memo[&root]);
+        }
+    }
+    out
 }
 
 /// The targets a run builds: the ones named, else the file's `default`
@@ -1032,5 +1094,60 @@ mod requested_targets_tests {
             let e = requested_targets(vec![], &l).unwrap_err().to_string();
             assert!(e.contains(&format!("names {name},")), "{e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod placement_depth_tests {
+    use super::placement_depths;
+    use n2::load::Loader;
+    use std::path::PathBuf;
+
+    fn depths(ninja: &str) -> std::collections::HashMap<PathBuf, u32> {
+        let mut l = Loader::new();
+        let mut bytes = ninja.as_bytes().to_vec();
+        bytes.push(0);
+        l.parse(PathBuf::from("build.ninja"), &bytes).unwrap();
+        placement_depths(&l.graph)
+    }
+
+    /// An archive over objects over a generated header: each edge sits one
+    /// wave above its deepest producer, through every input kind, and a phony
+    /// in between adds no wave. The archive reaches the header's generator
+    /// only through an ORDER-ONLY phony, as GN's inputdeps does (libhid.a).
+    #[test]
+    fn each_edge_sits_above_its_deepest_producer() {
+        let d = depths(
+            "rule r\n  command = r $out\n\
+             build gen.h: r src.in\n\
+             build a.o: r a.c | gen.h\n\
+             build b.o: r b.c\n\
+             build deps: phony gen.h\n\
+             build lib.a: r a.o || deps\n\
+             build top: r b.o lib.a\n",
+        );
+        let at = |p: &str| d[&PathBuf::from(p)];
+        assert_eq!(at("gen.h"), 1);
+        assert_eq!(at("b.o"), 1);
+        assert_eq!(at("a.o"), 2, "implicit input gen.h");
+        assert_eq!(at("deps"), 1, "a phony adds no wave");
+        assert_eq!(at("lib.a"), 3);
+        assert_eq!(at("top"), 4);
+        assert!(
+            !d.contains_key(&PathBuf::from("src.in")),
+            "a source is no output"
+        );
+    }
+
+    /// An order-only input orders like any other: dropped from the walk, an
+    /// archive whose only deep input is order-only would go in a wave with
+    /// the producers it needs.
+    #[test]
+    fn an_order_only_input_orders() {
+        let d = depths(
+            "rule r\n  command = r $out\n\
+             build g: r s\nbuild h: r g\nbuild x: r s || h\n",
+        );
+        assert_eq!(d[&PathBuf::from("x")], 3);
     }
 }
