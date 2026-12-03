@@ -341,8 +341,10 @@ binding rule; the long form is the detail file's mechanism notes.
   copy's directory; an unregistered produced grd DEFERS through the qrc
   machinery; an absolute value or a climb past the grd's directory is
   dropped, never joined.
-- **Environment**: `forwarded_to_tasks` is an allowlist (`NIX_*`,
-  `XML_CATALOG_FILES`, `PYTHONPATH`, `XDG_DATA_DIRS`,
+- **Environment**: `forwarded_to_tasks` is an allowlist (the
+  `NIX_CFLAGS_COMPILE`, `NIX_LDFLAGS`, `NIX_CC_WRAPPER`,
+  `NIX_BINTOOLS_WRAPPER`, `NIX_HARDENING_ENABLE` prefixes, never `NIX_*`
+  at large: `NIX_NINJA_*` knobs reach no task), `XML_CATALOG_FILES`, `PYTHONPATH`, `XDG_DATA_DIRS`,
   `NIX_GOBJECT_INTROSPECTION_DEFAULT_FALLBACK_LIBPATH`, `PKG_CONFIG_PATH`)
   plus `command_scoped` keys (`GETTEXTDATADIRS`, `NODEJS_EXECUTABLE`) that
   reach a task whose COMMAND names the consumer or whose INPUTS carry it by
