@@ -37,7 +37,6 @@ use nix_ninja_task::derived_file::DerivedFile;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
@@ -390,16 +389,7 @@ impl DiscoveryCache {
         if pending.is_empty() {
             return Ok(());
         }
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        if file.metadata()?.len() == 0 {
-            writeln!(file, "{}", header())?;
-        }
-        for line in pending.drain(..) {
-            writeln!(file, "{line}")?;
-        }
+        crate::resolve_cache::append_lines(&self.path, &header(), pending.drain(..))?;
         Ok(())
     }
 }

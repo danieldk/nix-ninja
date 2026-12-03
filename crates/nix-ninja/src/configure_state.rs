@@ -61,9 +61,10 @@ pub fn walk_skips(name: &str) -> bool {
 
 /// The driver's own state, which no walk or upload may take: this
 /// directory, and the NAR stamp file (`resolve_cache`) at `NIX_BUILD_TOP`,
-/// which changes between passes.
+/// which changes between passes, with its save's temp files
+/// (`replace_atomically`), present mid-save or left by a killed driver.
 pub fn is_state_dir(name: &str) -> bool {
-    name == STATE_DIR || name == crate::resolve_cache::NAR_FILE
+    name == STATE_DIR || name.starts_with(crate::resolve_cache::NAR_FILE)
 }
 
 /// This build dir's own state directory: under `NIX_BUILD_TOP` inside a
@@ -4425,6 +4426,9 @@ mod tests {
         let before = super::tree_hash(&d.join("dir"));
         write(&d.join("dir/.nix-ninja-state/x"), "pass 2");
         assert_eq!(super::tree_hash(&d.join("dir")), before, "state");
+        let tmp = format!("dir/{}.tmp.1.0", crate::resolve_cache::NAR_FILE);
+        write(&d.join(tmp), "a stamp save in flight");
+        assert_eq!(super::tree_hash(&d.join("dir")), before, "stamp temp");
         let _ = std::fs::remove_dir_all(&d);
     }
 

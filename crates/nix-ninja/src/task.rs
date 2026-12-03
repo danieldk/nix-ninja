@@ -6632,6 +6632,8 @@ mod plan_build_dir_walk_tests {
         std::fs::write(bd.join("conf.h"), "cfg").unwrap();
         std::fs::write(bd.join("prod.json"), "").unwrap();
         std::fs::write(bd.join(crate::resolve_cache::NAR_FILE), "stamps").unwrap();
+        let tmp = format!("{}.tmp.1.0", crate::resolve_cache::NAR_FILE);
+        std::fs::write(bd.join(&tmp), "a save in flight").unwrap();
         let produced = |rel: &str| rel == "prod.json";
 
         std::fs::create_dir_all(d.join("inc")).unwrap();
@@ -14452,11 +14454,13 @@ enum BuildDirDisposition {
 }
 
 /// A file this driver writes into the build dir itself: the resolve memo,
-/// the NAR stamps, the configure record and ninja's state files.
+/// the NAR stamps and a save's temp file beside them
+/// (`resolve_cache::replace_atomically`, left behind by a driver killed
+/// mid-save), the configure record and ninja's state files.
 pub fn is_driver_state(path: &Path) -> bool {
     path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
         n == crate::resolve_cache::FILE_NAME
-            || n == crate::resolve_cache::NAR_FILE
+            || crate::configure_state::is_state_dir(n)
             || n.starts_with(".ninja_log")
             || n.starts_with(".ninja_deps")
             || n.starts_with(".ninja_state_start")

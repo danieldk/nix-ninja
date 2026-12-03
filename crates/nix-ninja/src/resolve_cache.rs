@@ -466,18 +466,57 @@ pub fn flush() -> Result<()> {
     if lines.is_empty() {
         return Ok(());
     }
-    let new = !cache.path.exists();
+    append_lines(&cache.path, header(), lines)?;
+    Ok(())
+}
+
+/// Append `lines` to a cache file in ONE write, the header first when the
+/// file is empty, so concurrent drivers appending to one file each land
+/// whole. A `writeln!` per line issues the text and its newline as two
+/// writes, and another writer's line can land between them, gluing two
+/// entries into one. Two writers that both find the file empty both write a
+/// header; the second is a one-field line every parser skips.
+pub(crate) fn append_lines(
+    path: &Path,
+    header: &str,
+    lines: impl IntoIterator<Item = String>,
+) -> std::io::Result<()> {
     let mut f = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&cache.path)?;
-    if new {
-        writeln!(f, "{}", header())?;
+        .open(path)?;
+    let mut buf = String::new();
+    if f.metadata()?.len() == 0 {
+        buf.push_str(header);
+        buf.push('\n');
     }
     for line in lines {
-        writeln!(f, "{line}")?;
+        buf.push_str(&line);
+        buf.push('\n');
     }
-    Ok(())
+    f.write_all(buf.as_bytes())
+}
+
+/// Replace `path` with `body` atomically: write a temp file beside it, then
+/// rename it over. The temp name is unique per writer (process id and a
+/// per-process sequence number), because concurrent drivers share one stamp
+/// file: every shim invocation of a compiler-route build saves to the same
+/// `$NIX_BUILD_TOP` file. With one shared temp name a writer could truncate
+/// the inode another was still writing and publish it torn, and the other's
+/// rename then failed ENOENT (krb5 on the consumer's toolchain round: 32
+/// failed flushes in 618 driver runs). The last rename wins; stamps another
+/// writer saved in between are lost, which costs re-uploads only.
+pub(crate) fn replace_atomically(path: &Path, body: &str) -> std::io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp = path.with_file_name(name);
+    let done = fs::write(&tmp, body).and_then(|()| fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    done
 }
 
 pub(crate) const NAR_FILE: &str = ".nix-ninja-nar-stamps.v1";
@@ -529,15 +568,13 @@ pub fn load_nar_stamps() -> Vec<(PathBuf, u64, u128, StorePath)> {
 }
 
 /// Rewrite the stamp file wholesale from the current snapshot, atomically
-/// (tmp + rename), so a killed driver leaves the previous complete file
-/// rather than a torn one. Keys with a tab or newline are unencodable and
-/// skipped; no real path here carries either.
+/// (`replace_atomically`), so a killed driver leaves the previous complete
+/// file rather than a torn one. Keys with a tab or newline are unencodable
+/// and skipped; no real path here carries either.
 pub fn save_nar_stamps(entries: &[(PathBuf, u64, u128, StorePath)]) -> Result<()> {
     let Some(cache) = CACHE.get().and_then(|c| c.as_ref()) else {
         return Ok(());
     };
-    let path = cache.nar_path.clone();
-    let tmp = path.with_extension("v1.tmp");
     let mut body = String::from(NAR_HEADER);
     body.push('\n');
     for (key, size, mtime, sp) in entries {
@@ -550,8 +587,7 @@ pub fn save_nar_stamps(entries: &[(PathBuf, u64, u128, StorePath)]) -> Result<()
             cache.store_dir.display(sp)
         ));
     }
-    fs::write(&tmp, body)?;
-    fs::rename(&tmp, &path)?;
+    replace_atomically(&cache.nar_path, &body)?;
     Ok(())
 }
 
@@ -711,6 +747,95 @@ mod tests {
         let got = parse_persisted(&body_with_header(header()), header())
             .expect("the current header must load");
         assert_eq!(got.len(), 1, "the entry line must survive the gate");
+    }
+
+    /// Concurrent drivers replacing one stamp file must each succeed, leave
+    /// one writer's body whole, and leave no temp file behind. Threads stand
+    /// in for processes: with a temp name shared between writers (or unique
+    /// per process only) they collide exactly as the shim's drivers did.
+    #[test]
+    fn concurrent_replacements_each_land_whole() {
+        let d = std::env::temp_dir().join(format!("nn-replace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join(NAR_FILE);
+        // Bodies past a page, so one write cannot finish before another starts.
+        let bodies: Vec<String> = (0..8)
+            .map(|w| {
+                format!(
+                    "{NAR_HEADER}\n{}",
+                    format!("writer {w} line\n").repeat(2000)
+                )
+            })
+            .collect();
+        let failures: usize = std::thread::scope(|s| {
+            let handles: Vec<_> = bodies
+                .iter()
+                .map(|b| {
+                    let path = &path;
+                    s.spawn(move || {
+                        (0..200)
+                            .filter(|_| replace_atomically(path, b).is_err())
+                            .count()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        assert_eq!(failures, 0, "every concurrent replacement must succeed");
+        let got = fs::read_to_string(&path).unwrap();
+        assert!(
+            bodies.contains(&got),
+            "the file must be one writer's whole body"
+        );
+        let left: Vec<_> = fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            left,
+            vec![std::ffi::OsString::from(NAR_FILE)],
+            "temp files left: {left:?}"
+        );
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Concurrent appenders must not glue one line onto another: every line
+    /// in the file is the header or a line some writer appended.
+    #[test]
+    fn concurrent_appends_keep_lines_whole() {
+        let d = std::env::temp_dir().join(format!("nn-append-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join(FILE_NAME);
+        std::thread::scope(|s| {
+            for w in 0..8 {
+                let path = &path;
+                s.spawn(move || {
+                    for i in 0..300 {
+                        let lines = (0..4).map(|j| format!("w{w}\ti{i}\tj{j}"));
+                        append_lines(path, "HEADER", lines).unwrap();
+                    }
+                });
+            }
+        });
+        let body = fs::read_to_string(&path).unwrap();
+        assert!(
+            body.starts_with("HEADER\n"),
+            "the file must start with the header"
+        );
+        let bad: Vec<&str> = body
+            .lines()
+            .filter(|l| *l != "HEADER" && l.split('\t').count() != 3)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "{} glued line(s), first {:?}",
+            bad.len(),
+            bad.first()
+        );
+        assert_eq!(body.lines().filter(|l| *l != "HEADER").count(), 8 * 300 * 4);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
