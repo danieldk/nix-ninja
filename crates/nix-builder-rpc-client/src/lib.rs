@@ -311,6 +311,39 @@ async fn idle_timeout<T>(
     }
 }
 
+/// `idle_timeout` over a ladder of allowances on ONE future. A rung that
+/// passes in silence calls ON_QUIET with its index and allowance, and the
+/// same future runs on into the next rung; nothing is dropped or re-sent.
+/// `Err(n)` is all n rungs spent in silence. A rung's silence is counted from
+/// the later of the last frame and the rung's own start, so equal rungs do
+/// not expire together.
+async fn idle_ladder<T>(
+    rungs: &[std::time::Duration],
+    last: &std::sync::atomic::AtomicU64,
+    fut: impl std::future::Future<Output = T>,
+    mut on_quiet: impl FnMut(usize, std::time::Duration),
+) -> std::result::Result<T, usize> {
+    tokio::pin!(fut);
+    for (i, allowance) in rungs.iter().enumerate() {
+        let limit = allowance.as_millis() as u64;
+        let tick = std::time::Duration::from_millis((limit / 4).clamp(10, 5000));
+        let rung_start = now_ms();
+        loop {
+            tokio::select! {
+                out = &mut fut => return Ok(out),
+                _ = tokio::time::sleep(tick) => {
+                    let since = last.load(std::sync::atomic::Ordering::Relaxed).max(rung_start);
+                    if now_ms().saturating_sub(since) >= limit {
+                        on_quiet(i, *allowance);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Err(rungs.len())
+}
+
 /// The allowance every non-build exchange gets: the first rung of the
 /// build watchdog's ladder.
 fn upload_allowance() -> std::time::Duration {
@@ -1176,6 +1209,56 @@ mod watchdog_policy_tests {
             silent,
             Err(()),
             "a call silent for 600 ms passed a 150 ms allowance"
+        );
+    }
+
+    /// The in-build route waits on ONE request through quiet rungs: a
+    /// request that answers after two silent rungs is polled to its answer
+    /// (no re-send, which in a build is a second copy in the worker), and a
+    /// request that never answers spends every rung, equal rungs included.
+    #[test]
+    fn a_quiet_rung_keeps_the_same_request() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::time::Duration;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let ms = Duration::from_millis;
+        let polled_to_end = AtomicUsize::new(0);
+        let mut quiet = Vec::new();
+        let last = AtomicU64::new(super::now_ms());
+        let got = rt.block_on(super::idle_ladder(
+            &[ms(60), ms(60), ms(2000)],
+            &last,
+            async {
+                tokio::time::sleep(ms(300)).await;
+                polled_to_end.fetch_add(1, Ordering::Relaxed);
+                7
+            },
+            |i, a| quiet.push((i, a)),
+        ));
+        assert_eq!(got, Ok(7), "the request answered within the third rung");
+        assert_eq!(polled_to_end.load(Ordering::Relaxed), 1);
+        assert_eq!(quiet, vec![(0, ms(60)), (1, ms(60))], "two quiet rungs");
+
+        let mut n = 0;
+        let last = AtomicU64::new(super::now_ms());
+        let t0 = std::time::Instant::now();
+        let spent = rt.block_on(super::idle_ladder(
+            &[ms(40), ms(80), ms(80)],
+            &last,
+            std::future::pending::<()>(),
+            |_, _| n += 1,
+        ));
+        assert_eq!(spent, Err(3));
+        assert_eq!(n, 3, "each rung reported once");
+        // Each rung waits its own allowance: 200 ms in all. Counted from the
+        // last frame alone, the second equal rung expires with the first.
+        assert!(
+            t0.elapsed() >= ms(190),
+            "rungs overlapped: {:?}",
+            t0.elapsed()
         );
     }
 
@@ -2760,20 +2843,48 @@ impl BuilderRpcClient {
                 // stop, log lines) restamps `last`, so a long closure that is
                 // building is never dropped, and a wedged daemon still is.
                 let last = std::sync::atomic::AtomicU64::new(now_ms());
-                let outcome = idle_timeout(
-                    std::time::Duration::from_secs(allowance_s),
-                    &last,
-                    guard.execute(|client| async {
-                        use futures::StreamExt as _;
-                        let rl = client.build_paths_with_results(&merged, BuildMode::Normal);
-                        tokio::pin!(rl);
-                        while rl.next().await.is_some() {
-                            last.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
-                        }
-                        rl.await
-                    }),
-                )
-                .await;
+                let request = guard.execute(|client| async {
+                    use futures::StreamExt as _;
+                    let rl = client.build_paths_with_results(&merged, BuildMode::Normal);
+                    tokio::pin!(rl);
+                    while rl.next().await.is_some() {
+                        last.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+                    }
+                    rl.await
+                });
+                // IN A BUILD, WAIT ON THE SAME REQUEST; NEVER RE-SEND. The
+                // drop below frees a host daemon child's locks, but through a
+                // build's recursive socket the abandoned request keeps running
+                // in the worker, so a re-send is a second copy and buys
+                // nothing: stage 3's libhid.a placement went 32 GiB to 58 GiB
+                // that way. Silence only moves the request up the ladder
+                // (resolving a large closure sends no frame for minutes); a
+                // spent ladder fails as before.
+                let outcome = if self.in_drv {
+                    let rungs: Vec<std::time::Duration> = (stall_attempts
+                        ..=patience_limit(patience).max(stall_attempts))
+                        .map(|n| std::time::Duration::from_secs(stall_allowance_s(n)))
+                        .collect();
+                    let quiet = |i: usize, a: std::time::Duration| {
+                        eprintln!(
+                            "nix-ninja: [{}] WATCHDOG quiet on {waited_on}: no daemon \
+                             frame in {}s, waited since [{started_wall}]; still waiting, \
+                             not re-sending (in-build route: a drop frees nothing) \
+                             (rung {} of {})",
+                            now_s(),
+                            a.as_secs(),
+                            i + 1,
+                            rungs.len(),
+                        );
+                    };
+                    idle_ladder(&rungs, &last, request, quiet)
+                        .await
+                        .map_err(|spent| {
+                            stall_attempts += spent as u32;
+                        })
+                } else {
+                    idle_timeout(std::time::Duration::from_secs(allowance_s), &last, request).await
+                };
                 let others = IN_FLIGHT.fetch_sub(1, Relaxed).saturating_sub(1);
                 match outcome {
                     Ok(Ok(res)) => {
@@ -2847,7 +2958,16 @@ impl BuilderRpcClient {
                             now_s().saturating_sub(started_wall),
                         );
                     }
-                    Err(_elapsed) => {
+                    Err(()) if self.in_drv => {
+                        // The ladder above is spent on the one request; the
+                        // retry loop would re-send it.
+                        break Err(Error::DaemonStalled {
+                            attempts: stall_attempts,
+                            connect_failures,
+                            last_allowance_s: stall_allowance_s(stall_attempts.saturating_sub(1)),
+                        });
+                    }
+                    Err(()) => {
                         drop(guard);
                         stall_attempts += 1;
                         // A BEST-EFFORT CALL GETS ONE ALLOWANCE. Its caller
