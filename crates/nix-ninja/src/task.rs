@@ -85,7 +85,7 @@ impl Deref for Task {
 pub struct BuildResult {
     pub bid: BuildId,
     pub derived_path: Option<SingleDerivedPath>,
-    pub derived_files: Vec<DerivedFile>,
+    pub derived_files: Vec<(FileId, DerivedFile)>,
     pub err: Option<Error>,
 }
 
@@ -244,12 +244,14 @@ impl Runner {
 
             // Create DerivedFiles for all outputs if successful
             let derived_files = if let Some(ref final_derived_path) = derived_path {
-                let mut drv_outputs: Vec<DerivedFile> = Vec::new();
+                let mut drv_outputs: Vec<(FileId, DerivedFile)> = Vec::new();
                 for fid in task.outs() {
                     let file = &task.files[fid];
-                    let built_file =
-                        new_built_file(final_derived_path.clone(), file.name.clone().into());
-                    drv_outputs.push(built_file);
+                    let built_file = new_built_file(
+                        final_derived_path.clone(),
+                        output_build_path(&task.build_dir, &file.name),
+                    );
+                    drv_outputs.push((*fid, built_file));
                 }
                 drv_outputs
             } else {
@@ -296,8 +298,14 @@ impl Runner {
             ));
         }
 
-        for derived_file in result.derived_files {
-            self.add_derived_file(files, derived_file.clone());
+        for (fid, derived_file) in result.derived_files {
+            // A file can be spelled in several ways in the build graph (e.g.
+            // `relu_hip/relu.hip` and `/build/source/build/relu_hip/relu.hip`,
+            // which are different files to the graph). Make the result
+            // available under the name that the edge declared, and under the
+            // normalized path of the derived file.
+            self.derived_files.entry(fid).or_insert(derived_file.clone());
+            self.add_derived_file(files, derived_file);
         }
 
         Ok(result.bid)
@@ -409,7 +417,10 @@ impl Runner {
         let mut outputs: Vec<PathBuf> = Vec::new();
         for fid in build.outs() {
             let file = &files.by_id[*fid];
-            outputs.push(PathBuf::from(&file.name));
+            let output = output_build_path(&self.config.build_dir, &file.name);
+            if !outputs.contains(&output) {
+                outputs.push(output);
+            }
         }
 
         // Meson resolves `files(...)` in custom_target commands to absolute
@@ -921,6 +932,19 @@ fn which_store_path_opt(store_dir: &StoreDir, binary_name: &str) -> Result<Optio
         .map(Some)
 }
 
+/// Returns the path of an output relative to the build directory.
+///
+/// CMake also lists the byproducts of custom commands by absolute path (e.g.
+/// `/build/source/build/relu_hip/relu.hip` next to `relu_hip/relu.hip`). The
+/// path of an output is also its location inside the derivation output, so it
+/// must be relative.
+fn output_build_path(build_dir: &Path, name: &str) -> PathBuf {
+    Path::new(name)
+        .strip_prefix(build_dir)
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(name))
+}
+
 /// Returns true for files that CMake and Ninja write into the build directory
 /// to drive the build itself.
 fn is_build_system_bookkeeping(path: &Path) -> bool {
@@ -1133,5 +1157,22 @@ mod tests {
         for path in ["config.h", "gen/version.h", "relu_hip/relu.hip", "sub/build.ninja"] {
             assert!(!is_build_system_bookkeeping(Path::new(path)), "{path}");
         }
+    }
+
+    #[test]
+    fn outputs_inside_the_build_dir_are_relative() {
+        let build_dir = Path::new("/build/source/build");
+        assert_eq!(
+            output_build_path(build_dir, "/build/source/build/relu_hip/relu.hip"),
+            PathBuf::from("relu_hip/relu.hip")
+        );
+        assert_eq!(
+            output_build_path(build_dir, "relu_hip/relu.hip"),
+            PathBuf::from("relu_hip/relu.hip")
+        );
+        assert_eq!(
+            output_build_path(build_dir, "/elsewhere/x"),
+            PathBuf::from("/elsewhere/x")
+        );
     }
 }
