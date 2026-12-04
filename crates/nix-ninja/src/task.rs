@@ -23679,6 +23679,40 @@ mod closure_step_tests {
         assert!(!super::syncqt_passes_over("-sourceDir", &d, 2));
     }
 
+    /// A walk-found file renamed away before its upload (binutils `ar`'s
+    /// temp file under a parallel make), with the error built as
+    /// `new_opaque_file` and the walk build it.
+    #[test]
+    fn a_file_gone_before_its_upload_is_dropped_and_nothing_else_is() {
+        use anyhow::Context;
+        let d = super::Scratch::new(format!("nn-vanish-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        for f in ["a", "stf6eVPQ"] {
+            std::fs::write(d.join(f), b"x").unwrap();
+        }
+        let listed = vec![d.join("a"), d.join("stf6eVPQ"), d.join("sub")];
+        std::fs::rename(d.join("stf6eVPQ"), d.join("lib.a")).unwrap();
+        let gone = d.join("stf6eVPQ");
+        let e = std::fs::canonicalize(&gone)
+            .with_context(|| format!("canonicalize {}", gone.display()))
+            .context("uploading 3 file(s) found by the build-directory walk")
+            .unwrap_err();
+        assert!(super::vanished_since_listing(&e));
+        assert_eq!(
+            super::still_present(listed),
+            vec![d.join("a")],
+            "the vanished file and the directory are dropped, the rest kept in order"
+        );
+        let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(!super::vanished_since_listing(
+            &anyhow::Error::from(other).context("upload")
+        ));
+        assert!(
+            !super::vanished_since_listing(&anyhow::anyhow!("No such file or directory")),
+            "a message is not a NotFound: only a typed error counts"
+        );
+    }
+
     /// The OMP.inc edge of the LLVM rustc bootstraps (rustc 1.99.1, i686),
     /// as build.ninja spells it: tablegen, then CMake's depfile transform.
     #[test]
@@ -26085,14 +26119,57 @@ fn walk_dir_capped_uncached(
     // scan side gained this after svt-av1 died with a chain that could not be
     // attributed; this is its sibling, and it had none.
     let count = paths.len();
-    let out = new_opaque_files_because(rpc_client, build_dir, paths, "build-dir walk")
-        .with_context(|| {
-            format!(
-                "uploading {count} file(s) found by the build-directory walk of {}",
-                dir.display()
-            )
-        })?;
+    let out =
+        match new_opaque_files_because(rpc_client, build_dir, paths.clone(), "build-dir walk") {
+            // A file listed by the walk and gone by its upload is a write in
+            // progress beside this drive (binutils `ar`'s `stXXXXXX` temp file,
+            // renamed onto the archive by a parallel make job: cmake 4.4.4's
+            // in-source bootstrap). It was never an input. Upload what is still
+            // there, once; an edge whose upload succeeds never reaches this arm.
+            // DEFER(a carried directory that a parallel job writes into on a
+            // stable graph): such a carry is timing-dependent with or without
+            // this arm; branch include-operand-gate removes the cmake case and
+            // waits on a re-key batch.
+            Err(e) if vanished_since_listing(&e) => {
+                let kept = still_present(paths);
+                eprintln!(
+                    "nix-ninja: {} of {count} file(s) found by the build-directory walk of {} \
+                 vanished before upload; uploading the {} still present",
+                    count - kept.len(),
+                    dir.display(),
+                    kept.len()
+                );
+                let n = kept.len();
+                new_opaque_files_because(rpc_client, build_dir, kept, "build-dir walk")
+                    .with_context(|| {
+                        format!(
+                        "uploading {n} file(s) still present after the build-directory walk of {}",
+                        dir.display()
+                    )
+                    })?
+            }
+            r => r.with_context(|| {
+                format!(
+                    "uploading {count} file(s) found by the build-directory walk of {}",
+                    dir.display()
+                )
+            })?,
+        };
     Ok(Some(out))
+}
+
+/// Whether an upload failed because a file was absent when read
+/// (`NotFound` anywhere in the chain), as opposed to any other failure.
+fn vanished_since_listing(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+/// The walk's paths that are still regular files, in walk order.
+fn still_present(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.into_iter().filter(|p| p.is_file()).collect()
 }
 
 /// THE REFUSAL WAS UNREACHABLE FOR THE SHAPE THE DRIVER PASSES, and two
