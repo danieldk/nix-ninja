@@ -102,6 +102,11 @@ pub struct Runner {
     pub derived_files: HashMap<FileId, DerivedFile>,
     build_dir_inputs: HashMap<FileId, DerivedFile>,
 
+    // A phony build produces nothing: it is an alias for its inputs. Maps
+    // each phony output to the phony's inputs; a task that depends on such an
+    // output depends on those inputs instead (see `expand_phony_inputs`).
+    phony_aliases: HashMap<FileId, Vec<FileId>>,
+
     tx: mpsc::Sender<BuildResult>,
     rx: mpsc::Receiver<BuildResult>,
     tools: Tools,
@@ -156,6 +161,7 @@ impl Runner {
         Ok(Runner {
             derived_files: HashMap::new(),
             build_dir_inputs: HashMap::new(),
+            phony_aliases: HashMap::new(),
             tx,
             rx,
             tools,
@@ -200,6 +206,20 @@ impl Runner {
         build: &Build,
     ) -> Result<()> {
         let tx = self.tx.clone();
+
+        // A phony build has no command, so there is no derivation to write.
+        // Record the alias and complete the build right away. Dependents only
+        // start once this build is done, so they see the alias.
+        if build.cmdline.is_none() {
+            self.record_phony(files, build);
+            let _ = tx.send(BuildResult {
+                bid,
+                derived_path: None,
+                derived_files: Vec::new(),
+                err: None,
+            });
+            return Ok(());
+        }
 
         let tools = self.tools.clone();
         let task = self.new_task(files, build)?;
@@ -283,6 +303,43 @@ impl Runner {
         Ok(result.bid)
     }
 
+    fn record_phony(&mut self, files: &graph::GraphFiles, build: &Build) {
+        let ins: Vec<FileId> = build.ordering_ins().to_vec();
+        for fid in build.outs() {
+            // A phony without inputs over a file that exists marks that file
+            // as present (CMake writes these for files that its configure
+            // step read). It is not an alias for nothing: the file is an
+            // ordinary source file, so leave it to be resolved as one.
+            if ins.is_empty() && self.config.build_dir.join(&files.by_id[*fid].name).is_file() {
+                continue;
+            }
+            self.phony_aliases.insert(*fid, ins.clone());
+        }
+    }
+
+    // Replaces phony outputs by the files they alias, transitively. The
+    // boolean is true for files that were reached through a phony.
+    fn expand_phony_inputs(&self, fids: &[FileId]) -> Vec<(FileId, bool)> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<FileId> = HashSet::new();
+        let mut worklist: Vec<(FileId, bool)> = fids.iter().rev().map(|f| (*f, false)).collect();
+        while let Some((fid, via_phony)) = worklist.pop() {
+            if !seen.insert(fid) {
+                continue;
+            }
+            // A concrete output wins over an alias of the same name.
+            if self.derived_files.contains_key(&fid) {
+                out.push((fid, via_phony));
+                continue;
+            }
+            match self.phony_aliases.get(&fid) {
+                Some(aliased) => worklist.extend(aliased.iter().rev().map(|f| (*f, true))),
+                None => out.push((fid, via_phony)),
+            }
+        }
+        out
+    }
+
     fn add_derived_file(
         &mut self,
         files: &mut graph::GraphFiles,
@@ -312,8 +369,7 @@ impl Runner {
         // Iterate over all explict, implicit and order-only dependencies as
         // they must all be linked into the derivation's source directory.
         let mut input_set: HashMap<PathBuf, DerivedFile> = HashMap::new();
-        for fid in build.ordering_ins() {
-            // TODO: what about phony inputs?
+        for (fid, via_phony) in &self.expand_phony_inputs(build.ordering_ins()) {
             let input = match self.derived_files.get(fid) {
                 Some(df) => df.to_owned(),
                 None => {
@@ -327,6 +383,14 @@ impl Runner {
                         //     path: SingleDerivedPath::Opaque(StorePath::new(file.name)),
                         //     source: &file.name,
                         // }
+                        continue;
+                    }
+
+                    // CMake's phony targets order on things that are not
+                    // files that a task could use, such as the build
+                    // directory itself (`build x: phony || .`). Ninja treats
+                    // these as present, so drop them.
+                    if *via_phony && !self.config.build_dir.join(&file.name).is_file() {
                         continue;
                     }
 
@@ -439,7 +503,7 @@ fn build_task_derivation(
     let cmdline = match &task.cmdline {
         Some(c) => c,
         None => {
-            return Err(anyhow!("Phony tasks not yet supported"));
+            return Err(anyhow!("Task without a command"));
         }
     };
 
