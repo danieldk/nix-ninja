@@ -463,7 +463,18 @@ impl Runner {
         //
         // One way is to parse all the includes, then add it to our search
         // path above.
+        //
+        // Skip the bookkeeping of the build system that generated build.ninja
+        // though. Compile and link commands do not read it, and it records
+        // everything that went into the configuration (for instance the
+        // output name of a target), so passing it to every task would
+        // invalidate all of them whenever any of that changes. A task that
+        // does name such a file on its command line still gets it through the
+        // lookup above.
         for input in self.build_dir_inputs.values() {
+            if is_build_system_bookkeeping(&input.build_path) {
+                continue;
+            }
             input_set.insert(input.build_path.clone(), input.clone());
         }
 
@@ -910,6 +921,25 @@ fn which_store_path_opt(store_dir: &StoreDir, binary_name: &str) -> Result<Optio
         .map(Some)
 }
 
+/// Returns true for files that CMake and Ninja write into the build directory
+/// to drive the build itself.
+fn is_build_system_bookkeeping(path: &Path) -> bool {
+    if path.components().next().is_some_and(|c| c.as_os_str() == "CMakeFiles") {
+        return true;
+    }
+    matches!(
+        path.to_str(),
+        Some(
+            "build.ninja"
+                | "cmake_install.cmake"
+                | "CMakeCache.txt"
+                | "compile_commands.json"
+                | ".ninja_log"
+                | ".ninja_deps"
+        )
+    )
+}
+
 /// Returns the commands that a shell command line runs: the first word of
 /// every `&&`, `||`, `;` and `|` separated segment, without shell builtins.
 ///
@@ -1086,6 +1116,22 @@ mod tests {
         ];
         for (cmdline, expected) in cases {
             assert_eq!(command_words(cmdline).unwrap(), expected, "{cmdline}");
+        }
+    }
+
+    #[test]
+    fn bookkeeping_files_are_recognized() {
+        for path in [
+            "build.ninja",
+            "cmake_install.cmake",
+            "CMakeCache.txt",
+            "CMakeFiles/CMakeConfigureLog.yaml",
+            "CMakeFiles/_relu_cpu.dir/cmake_clean.cmake",
+        ] {
+            assert!(is_build_system_bookkeeping(Path::new(path)), "{path}");
+        }
+        for path in ["config.h", "gen/version.h", "relu_hip/relu.hip", "sub/build.ninja"] {
+            assert!(!is_build_system_bookkeeping(Path::new(path)), "{path}");
         }
     }
 }
