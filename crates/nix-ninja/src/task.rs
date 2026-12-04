@@ -659,19 +659,24 @@ fn build_task_derivation(
             format!("{}/bin", task.store_dir.display(&tools.patchelf)),
         ];
 
-        let cmdline_binary = cmdline
-            .split_whitespace()
-            .next()
-            .ok_or_else(|| anyhow!("No command found in cmdline"))?;
+        let commands = command_words(cmdline)?;
+        if commands.is_empty() {
+            return Err(anyhow!("No command found in cmdline"));
+        }
 
         // A command resolving outside the store (e.g. a `../gen.sh` script
         // from the source tree) is a task input handled by
         // `new_opaque_file` — it reaches the sandbox as an input symlink,
         // so only store binaries become inputs and PATH entries here.
-        if let Some(cmdline_path) = which_store_path_opt(&task.store_dir, cmdline_binary)? {
-            drv.inputs
-                .insert(SingleDerivedPath::Opaque(cmdline_path.clone()));
-            path.push(format!("{}/bin", task.store_dir.display(&cmdline_path)));
+        for command in commands {
+            if let Some(cmdline_path) = which_store_path_opt(&task.store_dir, &command)? {
+                drv.inputs
+                    .insert(SingleDerivedPath::Opaque(cmdline_path.clone()));
+                let bin = format!("{}/bin", task.store_dir.display(&cmdline_path));
+                if !path.contains(&bin) {
+                    path.push(bin);
+                }
+            }
         }
         drv.env
             .insert(b"PATH"[..].into(), path.join(":").into_bytes().into());
@@ -905,6 +910,31 @@ fn which_store_path_opt(store_dir: &StoreDir, binary_name: &str) -> Result<Optio
         .map(Some)
 }
 
+/// Returns the commands that a shell command line runs: the first word of
+/// every `&&`, `||`, `;` and `|` separated segment, without shell builtins.
+///
+/// CMake wraps link commands as `: && <linker> ... && :`, and custom commands
+/// as `cd <dir> && <command> ...`, so the first word is not always the tool.
+fn command_words(cmdline: &str) -> Result<Vec<String>> {
+    const BUILTINS: &[&str] = &[":", "cd", "true", "false", "exit"];
+
+    let mut commands = Vec::new();
+    let mut at_command = true;
+    for word in shell_words::split(cmdline)? {
+        if matches!(word.as_str(), "&&" | "||" | ";" | "|") {
+            at_command = true;
+            continue;
+        }
+        if at_command {
+            at_command = false;
+            if !BUILTINS.contains(&word.as_str()) {
+                commands.push(word);
+            }
+        }
+    }
+    Ok(commands)
+}
+
 fn extract_store_paths(
     store_dir: &StoreDir,
     store_regex: &Regex,
@@ -1032,4 +1062,30 @@ fn generate_frandom_seed(cmdline: &str) -> String {
     hasher.update(cmdline.as_bytes());
     let result = hasher.finalize();
     format!("{result:x}")[..16].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_words_skips_shell_noops_and_cd() {
+        let cases = [
+            ("g++ -c a.cc -o a.o", vec!["g++"]),
+            (
+                ": && /nix/store/x-gcc/bin/g++ -o a.so a.o && :",
+                vec!["/nix/store/x-gcc/bin/g++"],
+            ),
+            (
+                "cd ../build && /usr/bin/python ../gen.py -o x",
+                vec!["/usr/bin/python"],
+            ),
+            ("gen | sort ; rm -f a", vec!["gen", "sort", "rm"]),
+            ("echo 'a && b'", vec!["echo"]),
+            (":", vec![]),
+        ];
+        for (cmdline, expected) in cases {
+            assert_eq!(command_words(cmdline).unwrap(), expected, "{cmdline}");
+        }
+    }
 }
