@@ -83,6 +83,23 @@ fn main() -> Result<()> {
         std::process::exit(exit_code);
     }
 
+    // Ninja does not require a command to write all the outputs that its edge
+    // declares. CMake relies on this for the stamp-like outputs of custom
+    // targets (e.g. `CMakeFiles/<target>`). A derivation must create all its
+    // outputs though, so create empty files for the missing ones.
+    for output in &outputs {
+        if !output.build_path.exists() {
+            println!(
+                "nix-ninja-task: Warning: command did not create {}, creating an empty file",
+                output.build_path.display()
+            );
+            if let Some(parent) = output.build_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&output.build_path, b"")?;
+        }
+    }
+
     // Fix ELF RPATH to ensure it's linked against /nix/store paths rather
     // than relative path binaries in the build dir.
     patchelf::fix_rpaths(cli.store_dir.to_path(), &outputs)?;
