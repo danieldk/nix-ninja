@@ -105,10 +105,14 @@ pub fn create_deps_command(cmdline: &str, config: &DepsConfig) -> Result<Command
         }
         // Handle system include paths
         else if arg.starts_with("-isystem") {
+            // Pass the flag and directory as two arguments. nvcc does not
+            // accept a directory that is directly attached to the flag.
             if arg.len() > 8 {
-                include_flags.push(arg.clone());
+                include_flags.push("-isystem".to_string());
+                include_flags.push(arg[8..].to_string());
             } else if i + 1 < args.len() {
-                include_flags.push(format!("-isystem{}", args[i + 1]));
+                include_flags.push("-isystem".to_string());
+                include_flags.push(args[i + 1].clone());
                 i += 1;
             }
         }
@@ -235,7 +239,7 @@ mod tests {
                     output_path: PathBuf::from("system.d"),
                     include_system_headers: true,
                 },
-                expected: Ok("g++ -isystem/usr/include/boost -M -MF system.d file.cpp"),
+                expected: Ok("g++ -isystem /usr/include/boost -M -MF system.d file.cpp"),
             },
             TestCase {
                 name: "MQ MF flags removal",
