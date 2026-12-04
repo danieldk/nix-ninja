@@ -113,10 +113,14 @@ pub fn create_deps_command(cmdline: &str, config: &DepsConfig) -> Result<Command
             .iter()
             .find(|f| arg.starts_with(*f))
         {
+            // Pass the flag and directory as two arguments. nvcc does not
+            // a directory that is directly attached to the flag.
             if arg.len() > flag.len() {
-                include_flags.push(arg.clone());
+                include_flags.push(flag.to_string());
+                include_flags.push(arg[flag.len()..].to_string());
             } else if i + 1 < args.len() {
-                include_flags.push(format!("{flag}{}", args[i + 1]));
+                include_flags.push(flag.to_string());
+                include_flags.push(args[i + 1].clone());
                 i += 1;
             }
         }
@@ -228,7 +232,7 @@ mod tests {
                 name: "quote and after dirs are forwarded, attached and separate",
                 input: "gcc -iquote . -iquote/src/include -idirafter /sys -I. -c cpu.c",
                 config: DepsConfig::default(),
-                expected: Ok("gcc -iquote. -iquote/src/include -idirafter/sys -I. -MM -MF deps.d cpu.c"),
+                expected: Ok("gcc -iquote . -iquote /src/include -idirafter /sys -I. -MM -MF deps.d cpu.c"),
             },
             TestCase {
                 name: "spaces in include paths",
@@ -249,7 +253,7 @@ mod tests {
                     output_path: PathBuf::from("system.d"),
                     include_system_headers: true,
                 },
-                expected: Ok("g++ -isystem/usr/include/boost -M -MF system.d file.cpp"),
+                expected: Ok("g++ -isystem /usr/include/boost -M -MF system.d file.cpp"),
             },
             TestCase {
                 name: "MQ MF flags removal",
@@ -304,6 +308,31 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    // `cmd_to_string` joins arguments with spaces, so it cannot tell
+    // `-isystem dir` from `-isystem<dir>`. nvcc only accepts the former, so
+    // check the actual argument vector.
+    #[test]
+    fn test_system_include_dirs_are_separate_arguments() {
+        let config = DepsConfig::default();
+
+        for cmdline in [
+            "nvcc -isystem /usr/include/boost -c file.cu",
+            "nvcc -isystem/usr/include/boost -c file.cu",
+            "/opt/cuda/bin/nvcc -isystem /usr/include/boost -c file.cu",
+        ] {
+            let cmd = create_deps_command(cmdline, &config).unwrap();
+            let args: Vec<_> = cmd
+                .get_args()
+                .map(|arg| arg.to_string_lossy().to_string())
+                .collect();
+            assert_eq!(
+                args,
+                ["-isystem", "/usr/include/boost", "-MM", "-MF", "deps.d", "file.cu"],
+                "unexpected arguments for '{cmdline}'"
+            );
         }
     }
 }
