@@ -3,6 +3,7 @@ use clap::Parser;
 use harmonia_store_path::StoreDir;
 use nix_ninja_task::derived_file::{create_symlinks, DerivedFile};
 use nix_ninja_task::patchelf;
+use nix_ninja_task::prelude;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -77,7 +78,16 @@ fn main() -> Result<()> {
 
     // Spawn cmdline process via sh like ninja upstream does.
     println!("nix-ninja-task: Running: /bin/sh -c \"{}\"", cli.cmdline);
-    let exit_code = spawn_process(&cli.cmdline)?;
+    let prelude = env::var(prelude::TASK_PRELUDE_VAR)
+        .ok()
+        .filter(|p| !p.is_empty());
+    if let Some(prelude) = &prelude {
+        println!("nix-ninja-task: Sourcing prelude {prelude}");
+    }
+    let exit_code = spawn_process(&prelude::command_with_prelude(
+        &cli.cmdline,
+        prelude.is_some(),
+    ))?;
     if exit_code != 0 {
         println!("nix-ninja-task: Failed with exit code {exit_code}");
         std::process::exit(exit_code);

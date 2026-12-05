@@ -130,13 +130,14 @@ impl Runner {
         );
         let store_regex = Regex::new(&pattern)?;
 
+        // Besides the variables of the compiler and linker wrappers (and the
+        // task prelude), tasks get the variables that are listed in
+        // $NIX_NINJA_PASSTHROUGH_ENV.
+        let passthrough_env =
+            parse_passthrough_env(&env::var(PASSTHROUGH_ENV_VAR).unwrap_or_default());
         let mut wrapper_vars = HashMap::new();
         for (key, value) in env::vars() {
-            if key.starts_with("NIX_CFLAGS_COMPILE")
-                || key.starts_with("NIX_LDFLAGS")
-                || key.starts_with("NIX_CC_WRAPPER")
-                || key.starts_with("NIX_BINTOOLS_WRAPPER")
-            {
+            if is_forwarded_env(&key, &passthrough_env) {
                 wrapper_vars.insert(key, value);
             }
         }
@@ -932,6 +933,26 @@ fn which_store_path_opt(store_dir: &StoreDir, binary_name: &str) -> Result<Optio
         .map(Some)
 }
 
+/// Environment variable with the names of the variables (separated by
+/// whitespace) that are passed on to the task derivations, in addition to the
+/// ones that are always passed on. This is for variables that tools in the
+/// build read to change their behavior.
+const PASSTHROUGH_ENV_VAR: &str = "NIX_NINJA_PASSTHROUGH_ENV";
+
+fn parse_passthrough_env(names: &str) -> HashSet<String> {
+    names.split_whitespace().map(str::to_owned).collect()
+}
+
+/// Returns true if an environment variable is passed on to the tasks.
+fn is_forwarded_env(key: &str, passthrough_env: &HashSet<String>) -> bool {
+    key.starts_with("NIX_CFLAGS_COMPILE")
+        || key.starts_with("NIX_LDFLAGS")
+        || key.starts_with("NIX_CC_WRAPPER")
+        || key.starts_with("NIX_BINTOOLS_WRAPPER")
+        || key == nix_ninja_task::prelude::TASK_PRELUDE_VAR
+        || passthrough_env.contains(key)
+}
+
 /// Returns the path of an output relative to the build directory.
 ///
 /// CMake also lists the byproducts of custom commands by absolute path (e.g.
@@ -1141,6 +1162,32 @@ mod tests {
         for (cmdline, expected) in cases {
             assert_eq!(command_words(cmdline).unwrap(), expected, "{cmdline}");
         }
+    }
+
+    #[test]
+    fn passthrough_env_is_opt_in() {
+        let none = parse_passthrough_env("");
+        assert!(none.is_empty());
+        assert!(!is_forwarded_env("SOME_VARIABLE", &none));
+        assert!(!is_forwarded_env("HOME", &none));
+
+        let listed = parse_passthrough_env("SOME_VARIABLE  OTHER\nTHIRD");
+        for key in ["SOME_VARIABLE", "OTHER", "THIRD"] {
+            assert!(is_forwarded_env(key, &listed), "{key}");
+        }
+        assert!(!is_forwarded_env("SOME_VARIABLE_X", &listed));
+        assert!(!is_forwarded_env("HOME", &listed));
+
+        // The variables of the compiler wrappers and the prelude are always
+        // passed on.
+        assert!(is_forwarded_env("NIX_CFLAGS_COMPILE", &none));
+        assert!(is_forwarded_env("NIX_LDFLAGS_FOR_TARGET", &none));
+        assert!(is_forwarded_env("NIX_CC_WRAPPER_TARGET_HOST_x", &none));
+        assert!(is_forwarded_env(
+            "NIX_BINTOOLS_WRAPPER_TARGET_HOST_x",
+            &none
+        ));
+        assert!(is_forwarded_env("NIX_NINJA_TASK_PRELUDE", &none));
     }
 
     #[test]
