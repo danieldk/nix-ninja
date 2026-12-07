@@ -638,7 +638,7 @@ fn build_task_derivation(
 
     // Sort NIX_NINJA_INPUTS to ensure determinism.
     let mut inputs: Vec<String> = input_set.into_iter().collect();
-    inputs.sort();
+    nix_ninja_task::derived_file::sort_encoded_by_build_path(&mut inputs);
 
     drv.env.insert(
         b"NIX_NINJA_INPUTS"[..].into(),
@@ -749,7 +749,7 @@ fn build_dynamic_task_derivation(
         .iter()
         .map(|input| input.to_encoded(store_dir))
         .collect();
-    inputs.sort();
+    nix_ninja_task::derived_file::sort_encoded_by_build_path(&mut inputs);
     drv.env.insert(
         b"NIX_NINJA_INPUTS"[..].into(),
         inputs.join(" ").into_bytes().into(),

@@ -84,6 +84,21 @@ impl DerivedFile {
     }
 }
 
+/// Returns the build path of an encoded derived file (see
+/// `DerivedFile::to_encoded`).
+pub fn encoded_build_path(encoded: &str) -> &str {
+    encoded.split(':').nth(1).unwrap_or(encoded)
+}
+
+/// Sorts encoded derived files by build path.
+pub fn sort_encoded_by_build_path(encoded: &mut [String]) {
+    encoded.sort_by(|a, b| {
+        encoded_build_path(a)
+            .cmp(encoded_build_path(b))
+            .then_with(|| a.cmp(b))
+    });
+}
+
 impl fmt::Display for DerivedFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let base_path = match StorePathOrPlaceholder::from(&self.derived_path) {
@@ -141,4 +156,36 @@ pub fn create_symlinks(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoded_inputs_are_sorted_by_build_path() {
+        let a = "/zzz-placeholder-a:units/a.h:units/a.h".to_string();
+        let b = "/aaa-placeholder-b:units/b.h:units/b.h".to_string();
+        let c = "/mmm-source:units/c.h:".to_string();
+
+        let mut inputs = vec![b.clone(), c.clone(), a.clone()];
+        sort_encoded_by_build_path(&mut inputs);
+        assert_eq!(inputs, vec![a.clone(), b.clone(), c.clone()]);
+
+        // The placeholders of a and b change when the producing derivation
+        // changes. The order of the inputs does not.
+        let a2 = "/aaa-other-placeholder-a:units/a.h:units/a.h".to_string();
+        let b2 = "/zzz-other-placeholder-b:units/b.h:units/b.h".to_string();
+        let mut inputs2 = vec![b2.clone(), c.clone(), a2.clone()];
+        sort_encoded_by_build_path(&mut inputs2);
+        assert_eq!(inputs2, vec![a2, b2, c]);
+    }
+
+    #[test]
+    fn build_path_of_encoded_input() {
+        assert_eq!(
+            encoded_build_path("/nix/store/abc-x:units/a.h:units/a.h"),
+            "units/a.h"
+        );
+    }
 }

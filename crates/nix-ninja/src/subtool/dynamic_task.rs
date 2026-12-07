@@ -170,7 +170,7 @@ pub fn update_derivation_with_discoveries(
     if !new_deps.is_empty() {
         // Update NIX_NINJA_INPUTS with sorted list
         let mut inputs: Vec<String> = input_set.into_iter().collect();
-        inputs.sort();
+        nix_ninja_task::derived_file::sort_encoded_by_build_path(&mut inputs);
         drv.env.insert(
             b"NIX_NINJA_INPUTS"[..].into(),
             inputs.join(" ").into_bytes().into(),
