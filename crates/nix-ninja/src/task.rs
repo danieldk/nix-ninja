@@ -349,6 +349,13 @@ impl Runner {
         out
     }
 
+    // Whether a file is the output of a task derivation.
+    fn is_built(&self, file_id: FileId) -> bool {
+        self.derived_files
+            .get(&file_id)
+            .is_some_and(|file| matches!(file.derived_path, SingleDerivedPath::Built { .. }))
+    }
+
     fn add_derived_file(
         &mut self,
         files: &mut graph::GraphFiles,
@@ -375,10 +382,27 @@ impl Runner {
             build_files.insert(*fid, files.by_id[*fid].clone());
         }
 
-        // Iterate over all explict, implicit and order-only dependencies as
-        // they must all be linked into the derivation's source directory.
+        // For edges with a depfile (`deps = gcc`), drop order-only inputs
+        // that are generated and are not headers. For instance, these are
+        // other `.hip` files that `hipify` generated. The task does not
+        // read them, so they only cause false dependencies.
+        let dirtying_ins = self.expand_phony_inputs(build.dirtying_ins());
+        let order_only_ins =
+            self.expand_phony_inputs(&build.ordering_ins()[build.dirtying_ins().len()..]);
+        let has_depfile = build.deps.as_deref() == Some("gcc");
+        let mut ins = dirtying_ins;
+        for (file_id, via_phony) in order_only_ins {
+            let generated = self.is_built(file_id);
+            if has_depfile && generated && !is_header_like(Path::new(&files.by_id[file_id].name)) {
+                continue;
+            }
+            if !ins.iter().any(|(other, _)| *other == file_id) {
+                ins.push((file_id, via_phony));
+            }
+        }
+
         let mut input_set: HashMap<PathBuf, DerivedFile> = HashMap::new();
-        for (fid, via_phony) in &self.expand_phony_inputs(build.ordering_ins()) {
+        for (fid, via_phony) in &ins {
             let input = match self.derived_files.get(fid) {
                 Some(df) => df.to_owned(),
                 None => {
@@ -953,6 +977,22 @@ fn is_forwarded_env(key: &str, passthrough_env: &HashSet<String>) -> bool {
         || passthrough_env.contains(key)
 }
 
+/// Extensions of files that can be included by C-like sources.
+///
+/// This is a heuristic. A compile step that includes a generated file with
+/// another extension (e.g. `#include "table.generated"`), which it only gets
+/// through an order-only dependency, fails with a missing file error.
+const HEADER_EXTENSIONS: &[&str] = &[
+    "h", "hh", "hpp", "hxx", "h++", "hp", "inc", "inl", "ipp", "tcc", "def", "cuh",
+];
+
+/// Returns true for files that can be included by C-like sources.
+fn is_header_like(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| HEADER_EXTENSIONS.contains(&e))
+}
+
 /// Returns the path of an output relative to the build directory.
 ///
 /// CMake also lists the byproducts of custom commands by absolute path (e.g.
@@ -1188,6 +1228,22 @@ mod tests {
             &none
         ));
         assert!(is_forwarded_env("NIX_NINJA_TASK_PRELUDE", &none));
+    }
+
+    #[test]
+    fn header_like_files_are_recognized() {
+        for path in ["units/common_hip.h", "a.hpp", "x/y.inc", "b.cuh", "c.def"] {
+            assert!(is_header_like(Path::new(path)), "{path}");
+        }
+        for path in [
+            "units/scale.hip",
+            "a.cpp",
+            "b.o",
+            "CMakeFiles/hipify_x",
+            "d.cu",
+        ] {
+            assert!(!is_header_like(Path::new(path)), "{path}");
+        }
     }
 
     #[test]
