@@ -17,6 +17,12 @@ system that outputs ninja like CMake, meson, premake, gn, etc.
 
 </div>
 
+## Hugging Face kernels fork
+
+This fork of nix-ninja makes some changes that are needed for the Hugging Face
+[kernels](https://github.com/huggingface/kernels) project. We plan to upstream
+these changes once they had enough real-world testing.
+
 ## Key features
 
 > [!IMPORTANT]
@@ -67,6 +73,7 @@ export NINJA="${NIX_NINJA}/bin/nix-ninja"
 ```
 
 Then you can go to an example and run it like so:
+
 ```sh
 $ nix-shell
 $ cd examples/hello
