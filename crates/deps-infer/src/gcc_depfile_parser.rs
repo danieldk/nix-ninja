@@ -104,12 +104,12 @@ pub fn create_deps_command(cmdline: &str, config: &DepsConfig) -> Result<Command
             }
         }
         // Handle system include paths
-        else if arg.starts_with("-isystem") {
+        else if let Some(dir) = arg.strip_prefix("-isystem") {
             // Pass the flag and directory as two arguments. nvcc does not
             // accept a directory that is directly attached to the flag.
-            if arg.len() > 8 {
+            if !dir.is_empty() {
                 include_flags.push("-isystem".to_string());
-                include_flags.push(arg[8..].to_string());
+                include_flags.push(dir.to_string());
             } else if i + 1 < args.len() {
                 include_flags.push("-isystem".to_string());
                 include_flags.push(args[i + 1].clone());

@@ -305,7 +305,9 @@ impl Runner {
             // which are different files to the graph). Make the result
             // available under the name that the edge declared, and under the
             // normalized path of the derived file.
-            self.derived_files.entry(fid).or_insert(derived_file.clone());
+            self.derived_files
+                .entry(fid)
+                .or_insert(derived_file.clone());
             self.add_derived_file(files, derived_file);
         }
 
@@ -319,7 +321,13 @@ impl Runner {
             // as present (CMake writes these for files that its configure
             // step read). It is not an alias for nothing: the file is an
             // ordinary source file, so leave it to be resolved as one.
-            if ins.is_empty() && self.config.build_dir.join(&files.by_id[*fid].name).is_file() {
+            if ins.is_empty()
+                && self
+                    .config
+                    .build_dir
+                    .join(&files.by_id[*fid].name)
+                    .is_file()
+            {
                 continue;
             }
             self.phony_aliases.insert(*fid, ins.clone());
@@ -1009,7 +1017,11 @@ fn output_build_path(build_dir: &Path, name: &str) -> PathBuf {
 /// Returns true for files that CMake and Ninja write into the build directory
 /// to drive the build itself.
 fn is_build_system_bookkeeping(path: &Path) -> bool {
-    if path.components().next().is_some_and(|c| c.as_os_str() == "CMakeFiles") {
+    if path
+        .components()
+        .next()
+        .is_some_and(|c| c.as_os_str() == "CMakeFiles")
+    {
         return true;
     }
     matches!(
@@ -1257,7 +1269,12 @@ mod tests {
         ] {
             assert!(is_build_system_bookkeeping(Path::new(path)), "{path}");
         }
-        for path in ["config.h", "gen/version.h", "relu_hip/relu.hip", "sub/build.ninja"] {
+        for path in [
+            "config.h",
+            "gen/version.h",
+            "relu_hip/relu.hip",
+            "sub/build.ninja",
+        ] {
             assert!(!is_build_system_bookkeeping(Path::new(path)), "{path}");
         }
     }
