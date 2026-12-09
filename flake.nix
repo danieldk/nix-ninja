@@ -2,13 +2,7 @@
   description = "Ninja compatible incremental C/C++ build system with Nix ";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
-    nix = {
-      url = "github:NixOS/nix";
-      inputs.nixpkgs.follows = "nixpkgs";
-      inputs.nixpkgs-23-11.follows = "";
-      inputs.nixpkgs-regression.follows = "";
-    };
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     globset = {
       url = "github:pdtpartners/globset";
       inputs.nixpkgs-lib.follows = "nixpkgs";
@@ -54,7 +48,7 @@
 
   outputs = inputs@{ flake-parts, ... }:
     flake-parts.lib.mkFlake { inherit inputs; } {
-      systems = [ "x86_64-linux" ];
+      systems = [ "x86_64-linux" "aarch64-linux" ];
       imports = [ ./modules ];
       flake = { inherit (inputs.nixpkgs) lib; };
     };

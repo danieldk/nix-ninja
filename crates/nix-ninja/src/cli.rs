@@ -53,6 +53,12 @@ pub struct Cli {
     #[arg(long = "store-dir", default_value = "/nix/store", env = "NIX_STORE")]
     pub store_dir: StoreDir,
 
+    /// Nix system (e.g. x86_64-linux, aarch64-linux) that generated
+    /// derivations are built for [default: the system nix-ninja runs on, if
+    /// it is a supported one]
+    #[arg(long, env = "NIX_NINJA_SYSTEM")]
+    pub system: Option<String>,
+
     #[arg(long, default_value = "false", env = "NIX_NINJA_DRV", hide = true)]
     pub is_output_derivation: bool,
 
@@ -128,7 +134,20 @@ fn submit_outer_output(
 }
 
 fn build(cli: &Cli, build_dir: &Path, rpc_client: &Arc<BuilderRpcClient>) -> Result<DerivedFile> {
+    let system = match (&cli.system, build::host_system()) {
+        (Some(system), _) => system.clone(),
+        (None, Some(system)) => system.to_string(),
+        (None, None) => {
+            return Err(anyhow!(
+                "unsupported host platform ({} {}): pass --system (or set NIX_NINJA_SYSTEM) \
+                 to choose the Nix system to build for",
+                env::consts::ARCH,
+                env::consts::OS
+            ))
+        }
+    };
     let config = BuildConfig {
+        system,
         build_dir: build_dir.to_path_buf(),
         store_dir: cli.store_dir.clone(),
         is_output_derivation: cli.is_output_derivation,
