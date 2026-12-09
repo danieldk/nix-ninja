@@ -12,9 +12,24 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub struct BuildConfig {
+    pub system: String,
     pub build_dir: PathBuf,
     pub store_dir: StoreDir,
     pub is_output_derivation: bool,
+}
+
+/// The Nix system string for the platform nix-ninja itself was compiled for,
+/// or `None` if it isn't one we know how to name.
+pub const fn host_system() -> Option<&'static str> {
+    if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        Some("x86_64-linux")
+    } else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+        Some("aarch64-linux")
+    } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        Some("aarch64-darwin")
+    } else {
+        None
+    }
 }
 
 pub fn build(
@@ -31,7 +46,7 @@ pub fn build(
         tools,
         rpc_client.clone(),
         task::RunnerConfig {
-            system: "x86_64-linux".to_string(),
+            system: config.system,
             build_dir: config.build_dir,
             store_dir: config.store_dir,
             is_output_derivation: config.is_output_derivation,
@@ -306,5 +321,21 @@ impl<'a> Scheduler<'a> {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_system;
+
+    #[test]
+    fn host_system_matches_target_arch() {
+        let expected = match (std::env::consts::ARCH, std::env::consts::OS) {
+            ("x86_64", "linux") => Some("x86_64-linux"),
+            ("aarch64", "linux") => Some("aarch64-linux"),
+            ("aarch64", "macos") => Some("aarch64-darwin"),
+            _ => None,
+        };
+        assert_eq!(host_system(), expected);
     }
 }
