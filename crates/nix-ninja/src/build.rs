@@ -49,7 +49,7 @@ pub fn build(
     let fid = scheduler
         .lookup(name)
         .ok_or_else(|| anyhow!("unknown path requested: {}", name))?;
-    let _ = scheduler.want_file(fid);
+    scheduler.want_file(fid)?;
     scheduler.run()?;
 
     // println!("Successfully generated all derivations");
