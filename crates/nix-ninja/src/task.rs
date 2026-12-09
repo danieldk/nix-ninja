@@ -10,7 +10,7 @@ use harmonia_store_derivation::placeholder::Placeholder;
 use harmonia_store_path::{StoreDir, StorePath};
 use n2::{
     canon,
-    graph::{self, Build, BuildDependencies, BuildId, File, FileId},
+    graph::{self, Build, BuildDependencies, BuildId, File, FileId, Graph},
 };
 use nix_builder_rpc_client::BuilderRpcClient;
 use nix_ninja_task::derived_file::DerivedFile;
@@ -71,6 +71,10 @@ struct Task {
     files: HashMap<FileId, File>,
     inputs: Vec<DerivedFile>,
     outputs: Vec<PathBuf>,
+
+    // Outputs that the command may leave uncreated (see
+    // `required_output_paths`).
+    optional_outputs: Vec<PathBuf>,
 }
 
 impl Deref for Task {
@@ -106,6 +110,10 @@ pub struct Runner {
     // each phony output to the phony's inputs; a task that depends on such an
     // output depends on those inputs instead (see `expand_phony_inputs`).
     phony_aliases: HashMap<FileId, Vec<FileId>>,
+
+    // Paths (relative to the build directory) of the files that a build step
+    // needs to create, see `required_output_paths`.
+    required_outputs: HashSet<PathBuf>,
 
     tx: mpsc::Sender<BuildResult>,
     rx: mpsc::Receiver<BuildResult>,
@@ -163,6 +171,7 @@ impl Runner {
             derived_files: HashMap::new(),
             build_dir_inputs: HashMap::new(),
             phony_aliases: HashMap::new(),
+            required_outputs: HashSet::new(),
             tx,
             rx,
             tools,
@@ -198,6 +207,13 @@ impl Runner {
             self.build_dir_inputs.insert(fid, derived_file);
         }
         Ok(())
+    }
+
+    /// Determines which outputs of the build steps are required to build
+    /// `target`, see `required_output_paths`. Call this before starting
+    /// tasks.
+    pub fn require_outputs_for(&mut self, graph: &Graph, target: FileId) {
+        self.required_outputs = required_output_paths(graph, &self.config.build_dir, target);
     }
 
     pub fn start(
@@ -456,6 +472,15 @@ impl Runner {
             }
         }
 
+        // Ninja does not require a command to create all the outputs that its
+        // edge declares. Outputs that nothing needs (e.g. the stamp of a
+        // custom target) may stay uncreated.
+        let optional_outputs: Vec<PathBuf> = outputs
+            .iter()
+            .filter(|output| !self.required_outputs.contains(*output))
+            .cloned()
+            .collect();
+
         // Meson resolves `files(...)` in custom_target commands to absolute
         // paths at configure time. Those paths do not exist inside the task
         // sandbox, where inputs are symlinked at their build-dir-relative
@@ -546,8 +571,49 @@ impl Runner {
             files: build_files,
             inputs,
             outputs,
+            optional_outputs,
         })
     }
+}
+
+/// Returns the paths (relative to the build directory) of the files that a
+/// build step has to create when building `target`.
+///
+/// A file is required when it is the target or when a command takes it as an
+/// explicit or implicit input. Order-only inputs do not count, since a command
+/// does not read them. Other declared outputs may stay uncreated.
+pub fn required_output_paths(graph: &Graph, build_dir: &Path, target: FileId) -> HashSet<PathBuf> {
+    let mut aliases: HashMap<FileId, Vec<FileId>> = HashMap::new();
+    let mut worklist = vec![target];
+    for bid in graph.builds.all_ids() {
+        let build = &graph.builds[bid];
+        if build.cmdline.is_none() {
+            // A phony build has no command: it is an alias for its inputs. Map
+            // each phony output to those inputs, so that a required phony (the
+            // target, or an input of a command) can be replaced by the files
+            // it stands for.
+            for fid in build.outs() {
+                aliases.insert(*fid, build.ordering_ins().to_vec());
+            }
+        } else {
+            worklist.extend_from_slice(build.dirtying_ins());
+        }
+    }
+
+    let mut required: HashSet<FileId> = HashSet::new();
+    while let Some(fid) = worklist.pop() {
+        if !required.insert(fid) {
+            continue;
+        }
+        if let Some(ins) = aliases.get(&fid) {
+            worklist.extend_from_slice(ins);
+        }
+    }
+
+    required
+        .into_iter()
+        .map(|fid| output_build_path(build_dir, &graph.files.by_id[fid].name))
+        .collect()
 }
 
 fn build_task_derivation(
@@ -705,6 +771,20 @@ fn build_task_derivation(
         b"NIX_NINJA_OUTPUTS"[..].into(),
         outputs.join(" ").into_bytes().into(),
     );
+
+    // Outputs that the command may leave uncreated. The task creates an empty
+    // file for these and fails when any other output is missing.
+    let optional_outputs: Vec<String> = task
+        .optional_outputs
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    if !optional_outputs.is_empty() {
+        drv.env.insert(
+            b"NIX_NINJA_OPTIONAL_OUTPUTS"[..].into(),
+            optional_outputs.join(" ").into_bytes().into(),
+        );
+    }
 
     {
         // Prepare $PATH to have coreutils.
@@ -1276,6 +1356,66 @@ mod tests {
             "sub/build.ninja",
         ] {
             assert!(!is_build_system_bookkeeping(Path::new(path)), "{path}");
+        }
+    }
+
+    // Loads a Ninja file and returns the required output paths for `target`.
+    fn required_for(ninja: &str, target: &str) -> HashSet<String> {
+        let mut loader = n2::load::Loader::new();
+        let id = loader
+            .graph
+            .files
+            .id_from_canonical(n2::canon::to_owned_canon_path("build.ninja"));
+        let path = loader.graph.file(id).path().to_path_buf();
+        let mut bytes = ninja.as_bytes().to_vec();
+        bytes.push(0);
+        loader.parse(path, &bytes).unwrap();
+
+        let target = loader
+            .graph
+            .files
+            .lookup(&n2::canon::to_owned_canon_path(target))
+            .unwrap();
+        required_output_paths(&loader.graph, Path::new("/build/source/build"), target)
+            .into_iter()
+            .map(|p| p.display().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn only_outputs_that_a_command_needs_are_required() {
+        // The structure that CMake generates for hipify: a custom command
+        // with a stamp, the hipified source, and a header byproduct.
+        let required = required_for(
+            "rule gen\n  command = gen\n\
+             rule cc\n  command = cc\n\
+             build units/scale.hip units/common_hip.h CMakeFiles/hipify_x: gen units/scale.cu\n\
+             build hipify_x: phony CMakeFiles/hipify_x units/scale.hip units/common_hip.h\n\
+             build CMakeFiles/order: phony || hipify_x\n\
+             build scale.o: cc units/scale.hip || CMakeFiles/order\n\
+             build libx.so: cc scale.o\n",
+            "libx.so",
+        );
+        for path in ["libx.so", "scale.o", "units/scale.hip"] {
+            assert!(required.contains(path), "{path} should be required");
+        }
+        for path in ["units/common_hip.h", "CMakeFiles/hipify_x"] {
+            assert!(!required.contains(path), "{path} should be optional");
+        }
+    }
+
+    #[test]
+    fn inputs_through_a_phony_are_required() {
+        let required = required_for(
+            "rule gen\n  command = gen\n\
+             rule cc\n  command = cc\n\
+             build a.h b.h: gen\n\
+             build headers: phony a.h b.h\n\
+             build x.o: cc x.c headers\n",
+            "x.o",
+        );
+        for path in ["a.h", "b.h", "x.o"] {
+            assert!(required.contains(path), "{path} should be required");
         }
     }
 

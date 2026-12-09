@@ -39,17 +39,20 @@ pub fn build(
     )?;
     runner.read_build_dir(&mut loader.graph.files)?;
 
-    let mut scheduler = Scheduler::new(&mut loader.graph, &mut runner);
-
     // TODO: Support multiple targets, probably treat it like a dynamically
     // generated phony target.
     let Some(name) = targets.first() else {
         return Err(anyhow!("unimplemented"));
     };
-    let fid = scheduler
-        .lookup(name)
+    let fid = loader
+        .graph
+        .files
+        .lookup(&canon::to_owned_canon_path(name))
         .ok_or_else(|| anyhow!("unknown path requested: {}", name))?;
-    let _ = scheduler.want_file(fid);
+    runner.require_outputs_for(&loader.graph, fid);
+
+    let mut scheduler = Scheduler::new(&mut loader.graph, &mut runner);
+    scheduler.want_file(fid)?;
     scheduler.run()?;
 
     // println!("Successfully generated all derivations");
@@ -229,10 +232,6 @@ impl<'a> Scheduler<'a> {
             runner,
             build_states: BuildStates::new(build_count),
         }
-    }
-
-    pub fn lookup(&self, name: &str) -> Option<FileId> {
-        self.graph.files.lookup(&canon::to_owned_canon_path(name))
     }
 
     pub fn want_file(&mut self, fid: FileId) -> Result<()> {

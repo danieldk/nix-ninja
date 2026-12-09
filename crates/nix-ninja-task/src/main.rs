@@ -96,9 +96,24 @@ fn main() -> Result<()> {
     // Ninja does not require a command to write all the outputs that its edge
     // declares. CMake relies on this for the stamp-like outputs of custom
     // targets (e.g. `CMakeFiles/<target>`). A derivation must create all its
-    // outputs though, so create empty files for the missing ones.
+    // outputs though, so create empty files for the missing ones that no other
+    // build step needs as an input (nix-ninja lists these in
+    // $NIX_NINJA_OPTIONAL_OUTPUTS). Any other missing output is an error: an
+    // empty file would hide that the command did not do its job.
+    let optional_outputs: Vec<PathBuf> = env::var("NIX_NINJA_OPTIONAL_OUTPUTS")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(PathBuf::from)
+        .collect();
     for output in &outputs {
         if !output.build_path.exists() {
+            if !optional_outputs.contains(&output.build_path) {
+                println!(
+                    "nix-ninja-task: Error: command did not create {}",
+                    output.build_path.display()
+                );
+                std::process::exit(1);
+            }
             println!(
                 "nix-ninja-task: Warning: command did not create {}, creating an empty file",
                 output.build_path.display()
